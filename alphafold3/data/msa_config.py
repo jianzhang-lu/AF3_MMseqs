@@ -107,7 +107,7 @@ class RunConfig:
       doesn't make sense to set this to less than 2.
   """
 
-  config: JackhmmerConfig | NhmmerConfig
+  config: JackhmmerConfig | NhmmerConfig | MMseqs2Config
   chain_poly_type: str
   crop_size: int | None
 

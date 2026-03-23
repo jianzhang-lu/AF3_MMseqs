@@ -18,11 +18,6 @@ from alphafold3.cpp import mkdssp
 import jax.numpy as jnp
 import numpy as np
 from scipy import spatial
-import scipy
-from typing import *
-
-
-
 
 
 # From Sander & Rost 1994 https://doi.org/10.1002/prot.340200303
@@ -50,17 +45,18 @@ MAX_ACCESSIBLE_SURFACE_AREA = {
 }
 
 # Weights for ranking confidence.
+_IPTM_WEIGHT = 0.8
+_FRACTION_DISORDERED_WEIGHT = 0.5
 _CLASH_PENALIZATION_WEIGHT = 100.0
 
 
 def windowed_solvent_accessible_area(cif: str, window: int = 25) -> np.ndarray:
-  """Implementation of AlphaFold_RSA.
+  """Implementation of AlphaFold-RSA.
 
-  AlphaFold_RSA defined in
-  https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9601767/.
+  AlphaFold-RSA defined in https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9601767.
 
   Args:
-    cif: raw cif string.
+    cif: Raw cif string.
     window: The window over which to average accessible surface area
 
   Returns:
@@ -99,8 +95,8 @@ def fraction_disordered(
   Args:
     struc: A structure to compute rASA metrics on.
     rasa_disorder_cutoff: The threshold at which residues are considered
-      disordered.  Default value taken from
-      https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9601767/.
+      disordered. Default value taken from
+      https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9601767.
 
   Returns:
     The fraction of protein residues that are disordered
@@ -116,14 +112,16 @@ def fraction_disordered(
       rasa.extend(seq_rasa[chain_seq])
       continue
     chain_struc = struc.filter(chain_id=chain_id)
+    # Rename the chain to 'A' as MKDSSP supports only single letter chain IDs.
+    chain_struc = chain_struc.rename_chain_ids(new_id_by_old_id={chain_id: 'A'})
     try:
       rasa_per_residue = windowed_solvent_accessible_area(
           chain_struc.to_mmcif()
       )
       seq_rasa[chain_seq] = rasa_per_residue
       rasa.extend(rasa_per_residue)
-    except (ValueError, RuntimeError):
-      logging.warning('%s: rasa calculation failed', struc.name)
+    except (ValueError, RuntimeError) as e:
+      logging.warning('%s: rasa calculation failed: %s', struc.name, e)
 
   if not rasa:
     return 0.0
@@ -184,21 +182,19 @@ def has_clash(
   return False
 
 
- 
-def get_IS_ranking_score(
-    ptm: float, IS_score: float, fraction_disordered_: float, has_clash_: bool
+def get_ranking_score(
+    ptm: float, iptm: float, fraction_disordered_: float, has_clash_: bool
 ) -> float:
-  # pTM will be used when there is only one chain or no interacting chains.
-  if IS_score == 0:
-    ranking_value = ptm
+  # ipTM is NaN for single chain structures. Use pTM for such cases.
+  if np.isnan(iptm):
+    ptm_iptm_average = ptm
   else:
-    ranking_value = IS_score
+    ptm_iptm_average = _IPTM_WEIGHT * iptm + (1.0 - _IPTM_WEIGHT) * ptm
   return (
-      ranking_value
+      ptm_iptm_average
+      + _FRACTION_DISORDERED_WEIGHT * fraction_disordered_
       - _CLASH_PENALIZATION_WEIGHT * has_clash_
   )
-  
-  
 
 
 def rank_metric(
@@ -339,6 +335,9 @@ def weighted_nanmean(
   with warnings.catch_warnings():
     # Mean of empty slice is ok and should return a NaN.
     warnings.filterwarnings(action='ignore', message='Mean of empty slice')
+    warnings.filterwarnings(
+        action='ignore', message='invalid value encountered in (scalar )?divide'
+    )
     return np.nanmean(value * mask_with_nan, axis=axis) / np.nanmean(
         mask_with_nan, axis=axis
     )
@@ -662,357 +661,3 @@ def chain_pairwise_predicted_tm_scores(
       all_pairs_iptms[i, i + j] = iptm
       all_pairs_iptms[i + j, i] = iptm
   return all_pairs_iptms
-
-def predicted_tm_score_for_IS(
-    full_pae: np.ndarray,
-    bin_centers: np.ndarray,
-    pair_mask: np.ndarray,
-    residue_weights: Optional[np.ndarray] = None,
-    chain_mask: Optional[np.ndarray] = None,
-    inter_chain_mask: Optional[np.ndarray] = None) -> np.ndarray:
-  """Computes predicted TM alignment score.
-
-  Args:
-    full_pae: [num_res, num_res, num_bins] the full predicted alignment error from the confidence head.
-    bin_centers: [num_bins] the normalized centers of the error bins
-    pair_mask: A [num_res, num_res] mask. The TM score will only aggregate over
-      masked-on entries.
-    residue_weights: [num_res] the per residue weights to use for the
-      expectation used only for IS-score calculations. 
-
-  Returns:
-    ptm_score: the predicted TM alignment score for IS-score calculations.
-  """
-  # residue_weights has to be in [0, 1], but can be floating-point, i.e. the
-  # exp. resolved head's probability.
-  if residue_weights is None:
-    residue_weights = np.ones(full_pae.shape[0])
-
-
-  num_res = np.sum(residue_weights)
-  # Clip num_res to avoid negative/undefined d0.
-  clipped_num_res = jnp.maximum(num_res, 19)
-
-
-  # Compute d_0(num_res) as defined by TM-score, eqn. (5) in
-  # http://zhanglab.ccmb.med.umich.edu/papers/2004_3.pdf
-  # Yang & Skolnick "Scoring function for automated
-  # assessment of protein structure template quality" 2004
-  d0 = 1.24 * (clipped_num_res - 15) ** (1./3) - 1.8
-
-  # This modification may assist with prediction
-  if d0 < 0.5: d0 = 0.02*num_res
-  
-  bin_centers = bin_centers[0, :]
-  bin_centers = bin_centers[None, None, :]
-
-  # Converts the PAE to probabilities
-  pae_probs = scipy.special.softmax(full_pae, axis=-1)
-  
-
-  # Calculates the TM-Score term for every bin
-  tm_per_bin = 1.0 / (1 + jnp.square(bin_centers) / jnp.square(d0))
-     
-  predicted_tm_term = jnp.sum(pae_probs * tm_per_bin, axis=-1)
-
-  # Assists in the calculation of the interface-similarity score
-  if inter_chain_mask is not None:
-      predicted_tm_term = predicted_tm_term * inter_chain_mask
-
-  normed_residue_mask = residue_weights / (1e-8 + residue_weights.sum())
-
-  if chain_mask is not None:
-      per_alignment = np.sum(predicted_tm_term * normed_residue_mask * chain_mask, axis=-1)
-      return np.asarray(per_alignment[(per_alignment * residue_weights).argmax()])
-  else:
-      per_alignment = np.sum(predicted_tm_term * normed_residue_mask, axis=-1)
-      return np.asarray(per_alignment[(per_alignment * residue_weights).argmax()])
-
-
-
-def predicted_interface_tm_score(
-    full_pae: np.ndarray,
-    bin_centers: np.ndarray,
-    # residue_indices: np.ndarray,
-    pos: np.ndarray,
-    atom_mask: np.ndarray,
-    asym_id: np.ndarray,
-    residue_weights: Optional[np.ndarray] = None,
-    distance_threshold: Optional[int] = 4.5,
-    inter_chain_mask: Optional[np.ndarray] = None) -> Dict[str, Union[np.ndarray, int]]:
-
-  """Computes the predicted interfacial TM-score using only the residues
-    that make up the interface between different chains in a protein
-    complex (piTM)
-
-  Args:
-    full_pae: [num_res, num_res, num_bins] the full predicted alignment error from the confidence head.
-    bin_centers: [num_bins] the normalized centers of the error bins
-    residue_weights: [num_res] the per residue weights to use for the
-      expectation.
-    distance_threshold: maximum distance between two residue's heavy atoms
-      from different chains to be considered in the interface
-
-  Returns:
-    None if target is a single chain, otherwise
-    pitm_dict: a dict of np.ndarrays containing
-      "score" - piTM score for the sequence
-      "num_residues" - number of residues in the interface
-      "num_contacts" - number of contacts along the interface of protein complex
-
-  """
-  # only calculate piTMS if there is a multi-chain target
-  
-  if np.all(asym_id == asym_id[0]):
-    return {
-      'score': np.asarray(0),
-      'num_residues': np.asarray(0, dtype=np.int32),
-      'num_contacts': np.asarray(0, dtype=np.int32),
-    }
-
-  residue_mask, contact_mask = get_residue_and_contact_masks(
-      asym_id, pos, atom_mask, distance_threshold)
-
-  # return 0.0 if no inter-chain contacts found
-  
-  if residue_mask.sum() == 0:
-    return {
-      'score': np.asarray(0),
-      'num_residues': np.asarray(0, dtype=np.int32),
-      'num_contacts': np.asarray(0, dtype=np.int32),
-    }
-    
-    
-  # Operate only over interfacial residues
-  '''print("The residue weights for the piTM are: ")
-    get_ranking_score(residue_weights)'''
-  if residue_weights is None:
-    residue_weights = np.ones(full_pae.shape[0])
-  residue_weights = residue_weights * residue_mask
-
-  # Returns piTM score and other relevant data
-  return {
-    'score': predicted_tm_score_for_IS(full_pae, bin_centers, residue_weights, inter_chain_mask=inter_chain_mask),
-    'num_residues': np.asarray( residue_mask.sum() ),
-    'num_contacts': np.asarray( contact_mask.sum() ),
-  }
-  
-
-  
-def make_tm_score_masks(asym_id):
-  
-  # Creates an inter-chain mask where only residues relevant to the TM score are marked as ones.
-  # This necessitates that the best local frame from residues of other chains.
-  
-  full_length = len(asym_id)
-
-  def _make_tm_score_masks(start_a, end_a):
-      inter_chain_mask = np.zeros((full_length, full_length))
-      chain_mask = np.zeros(full_length, dtype=int)
-      chain_mask[start_a:end_a] = 1
-      inter_chain_mask[start_a:end_a,:] = 1
-      inter_chain_mask[:,start_a:end_a] = 1
-      inter_chain_mask[start_a:end_a,start_a:end_a] = 0
-      return inter_chain_mask == 1, chain_mask == 1
-
-  tm_masks = []
-  for i in range(int(asym_id.max()+1)):
-    rangei = np.where(asym_id == i)[0]
-
-    prev_id = np.roll(rangei, 1)
-    
-    diff = np.abs(rangei - prev_id)
-  
-    non_contiguous = diff > 1
-
-    if len(non_contiguous) > 0:
-        non_contiguous[0] = False
-    else:
-        continue
-
-    if np.any(non_contiguous):
-      # If the range is not contiguous (ie. the superchain crosses chains not
-      # next to each other in the sequence) xor the masks of each contiguous sequence
-      ranges = []
-      start = 0
-      for end in np.where(non_contiguous)[0]:
-        if end == 0:
-          continue
-        ranges.append((rangei[start], rangei[end]))
-        start = end
-      inter_chain_mask = None
-      chain_mask = None
-      for starti, termini in ranges:
-        _inter_mask, _mask  = _make_tm_score_masks(starti, termini)
-        if inter_chain_mask is None:
-          inter_chain_mask = _inter_mask
-          chain_mask = _mask
-        else:
-          inter_chain_mask = np.bitwise_xor(inter_chain_mask, _inter_mask)
-          chain_mask = np.bitwise_xor(chain_mask, _mask)
-        tm_masks.append((inter_chain_mask, chain_mask))
-
-    else:
-      starti, termini = rangei.min(), rangei.max() + 1
-      tm_masks.append(_make_tm_score_masks(starti, termini))
-
-  return tm_masks 
-
-
-
-def predicted_interface_score(
-    full_pae: np.ndarray,
-    bin_centers: np.ndarray,
-    pos: np.ndarray,
-    atom_mask: np.ndarray,
-    asym_id: np.ndarray,
-    residue_weights: Optional[np.ndarray] = None,
-    distance_threshold: Optional[float] = 4.5) -> Dict[str, Union[np.ndarray, int]]:
-  """ Returns the predicted interface-similarity score, the number of residues in the interface, and
-    the number of contacts in the complex model. This is a further tweak from piTM by
-    looking the best tm-score estimate from other chains
-
-  Args:
-    full_pae: [num_res, num_res, num_bins] the full predicted alignment error from the confidence head.
-    bin_centers: [num_bins] the normalized centers of the error bins
-    residue_weights: [num_res] the per residue weights to use for the
-      expectation.
-    pos: [num_res, atom_type_num, 3] the predicted atom positions
-    atom_mask: mask for atoms (each residue type has different number of atoms)
-    asym_id: [num_res] a unique integer per chain indicating the chain number.
-      The ordering of the input chains is arbitrary (As defined by AF-Multimer
-      paper)
-    residue_weights: [num_res] the per residue weights to use for the
-      expectation.
-    distance_threshold: maximum distance between two residue's heavy atoms
-      from different chains to be considered in the interface
-      
-  Returns:
-    None if target is a single chain, otherwise
-    is_score_dict: dict of np.ndarrays containing
-      "score" - piTM score for the sequence
-      "num_residues" - number of residues in the interface
-      "num_contacts" - number of contacts along the interface of protein complex
-  """
-  # only calculate the score if multi-chain target
-  if np.all(asym_id == asym_id[0]):
-    return {
-      'score': np.asarray(0),
-      'num_residues': np.asarray(0, dtype=np.int32),
-      'num_contacts': np.asarray(0, dtype=np.int32),
-    }
-
-  residue_mask, contact_mask = get_residue_and_contact_masks(
-      asym_id, pos, atom_mask, distance_threshold)
-
-  # return 0.0 if no inter-chain contacts found
-  if residue_mask.sum() == 0:
-    return {
-      'score': np.asarray(0),
-      'num_residues': np.asarray(0, dtype=np.int32),
-      'num_contacts': np.asarray(0, dtype=np.int32),
-    }
-
-  score = calculate_interface_score(
-    full_pae, bin_centers, asym_id, residue_mask, residue_weights
-  )
-
-  return {
-      'score': score,
-      'num_residues': np.asarray(residue_mask.sum(), dtype=np.int32),
-      'num_contacts': np.asarray(contact_mask.sum(), dtype=np.int32),
-  }
-  
-def get_residue_and_contact_masks(
-    asym_id: np.array,
-    pos: np.ndarray,
-    atom_mask: np.ndarray,
-    distance_threshold: Optional[float] = 4.5,):
-  """Computes the residue and contact masks for the IS-score
-
-  Args:
-    asym_id: [num_res] a unique integer per chain indicating the chain number.
-      The ordering of the input chains is arbitrary (As defined by AF-Multimer
-      paper)
-    pos: [num_res, atom_type_num, 3] the predicted atom positions
-    atom_mask: mask for atoms (each residue type has different number of atoms)
-    distance_threshold: maximum distance between two residue's heavy atoms
-      from different chains to be considered in the interface
-
-  Returns:
-    residue_mask - [num_res] array indicating if a residue is in the interface
-      of the complex.
-    contact_mask - [num_res, num_res] 2D array indicating which residues are
-      in contact with each other (only for interface residues)
-  """
-
-  residue_mask = np.zeros(pos.shape[0]).astype(bool)
-  contact_mask = np.zeros((pos.shape[0], pos.shape[0])).astype(bool)
-
-  # calculates the minimum distance between each residue's heavy atoms
-  def get_min_pairwise_dist(a, b, mask_a, mask_b):
-    a = a[mask_a > 0.5]
-    b = b[mask_b > 0.5]
-    pairwise_dist = scipy.spatial.distance.cdist(a, b, metric='euclidean')
-    return pairwise_dist.min()
-
-  for i in range(pos.shape[0]):
-      for j in range(i+1, pos.shape[0]):  # use symmetry
-          if asym_id[i] != asym_id[j]:
-              if atom_mask[i].sum() == 0 or atom_mask[j].sum() == 0:
-                  continue
-              dist = get_min_pairwise_dist(pos[i], pos[j], atom_mask[i], atom_mask[j])
-              residue_mask[i] = residue_mask[i] or dist < distance_threshold
-              residue_mask[j] = residue_mask[j] or dist < distance_threshold
-              contact_mask[i, j] = contact_mask[i, j] or dist < distance_threshold
-  return residue_mask, contact_mask
-  
-  
-#Modification: added the interface-similarity score calculation 
-
-def calculate_interface_score(
-    full_pae: np.ndarray,
-    bin_centers: np.ndarray,
-    asym_id: np.ndarray,
-    residue_mask: np.ndarray,
-    residue_weights: Optional[np.ndarray] = None) -> Dict[str, Union[np.ndarray, int]]:
-  """Directly omputes the interface-score of a complex model.
-
-  Args:
-    full_pae: [num_res, num_res, num_bins] the full_pae output from
-      PredictedAlignedErrorHead.
-    bin_centers: [num_bins] the centers of the error bins.
-    asym_id: [num_res] a unique integer per chain indicating the chain number.
-      The ordering of the input chains is arbitrary (As defined by AF-Multimer
-      paper)
-    residue_mask: [num_res] array indicating if a residue is in the interface
-      of the complex.
-    residue_weights: [num_res] the per residue weights to use for the
-      expectation.
-    distance_threshold: maximum distance between two residue's heavy atoms
-      from different chains to be considered in the interface
-
-  Returns:
-    score - the IS-score for the model
-  """
-  
-  #print(asym_id)
-
-  tm_masks= make_tm_score_masks(asym_id)
-
-  # select only interfacial residues
-  if residue_weights is None:
-    residue_weights = np.ones(full_pae.shape[0])
-  residue_weights = residue_weights * residue_mask
-
-  # calculate the tm-score for interface residues of each chain (or chain set) pair, and sum them.
-  score = 0
-  for inter_chain_mask, chain_mask in tm_masks:
-    sc = predicted_tm_score_for_IS(full_pae, bin_centers, residue_weights,
-           chain_mask=chain_mask, inter_chain_mask=inter_chain_mask )
-    score += sc
-
-  # return the  interaction score and other interface data
-  return score
-  
-  

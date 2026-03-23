@@ -11,7 +11,6 @@
 """Functions for parsing various file formats."""
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from typing import IO, TypeAlias
 
 from alphafold3.cpp import fasta_iterator
@@ -19,17 +18,6 @@ from alphafold3.cpp import msa_conversion
 
 
 DeletionMatrix: TypeAlias = Sequence[Sequence[int]]
-
-@dataclass
-class Database:
-    """Configuration for a sequence database.
-
-  Attributes:
-      name: Name of the database.
-      path: Path to the database file.
-  """
-    name: str
-    path: str
 
 
 def lazy_parse_fasta_string(fasta_string: str) -> Iterable[tuple[str, str]]:
@@ -76,7 +64,6 @@ def parse_fasta(fasta_string: str) -> tuple[Sequence[str], Sequence[str]]:
 def convert_a3m_to_stockholm(a3m: str, max_seqs: int | None = None) -> str:
   """Converts MSA in the A3M format to the Stockholm format."""
   sequences, descriptions = parse_fasta(a3m)
-  
   if max_seqs is not None:
     sequences = sequences[:max_seqs]
     descriptions = descriptions[:max_seqs]

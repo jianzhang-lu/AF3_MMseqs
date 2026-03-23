@@ -38,8 +38,6 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 import numpy as np
-import json
-
 
 
 def get_predicted_structure(
@@ -145,56 +143,6 @@ def create_target_feat_embedding(
 
   return target_feat
 
-def _compute_pitm(
-    result: base_model.ModelResult,
-    passed_asym_id: np.ndarray) -> np.ndarray:
-    """Computes the ipTM metrics from PAE."""
-    
-    
-        
-
-    pae_logits = result['pae_logits']
-    atom_positions_list = result['diffusion_samples']['atom_positions']
-    mask_list = result['diffusion_samples']['mask']
-    bin_centers = result['bin_centers']
-    pitms = []
-    for pae_logits, atom_positions, mask in zip(pae_logits, atom_positions_list, mask_list):
-        pitm = confidences.predicted_interface_tm_score(
-            full_pae=pae_logits,
-            bin_centers=bin_centers,
-            pos=atom_positions,
-            atom_mask=mask,
-            asym_id=passed_asym_id,
-        )
-        pitms.append(pitm)
-    
-    # Combine the scores into a single NumPy array
-    return np.array(pitms)
-
-  
-def _compute_pIS(
-    result: base_model.ModelResult,
-    passed_asym_id: np.ndarray) -> np.ndarray:
-    """Computes the IS-score metrics from PAE."""
-    pae_logits = result['pae_logits']
-    atom_positions_list = result['diffusion_samples']['atom_positions']
-    mask_list = result['diffusion_samples']['mask']
-    bin_centers = result['bin_centers']
-
-    # Process each structure independently
-    IS_scores = []
-    for pae_logits, atom_positions, mask in zip(pae_logits, atom_positions_list, mask_list):
-        IS_score = confidences.predicted_interface_score(
-            full_pae=pae_logits,
-            bin_centers=bin_centers,
-            pos=atom_positions,
-            atom_mask=mask,
-            asym_id=passed_asym_id,
-        )
-        IS_scores.append(IS_score)
-
-    # Combine the scores into a single NumPy array
-    return np.array(IS_scores)
 
 def _compute_ptm(
     result: base_model.ModelResult,
@@ -250,9 +198,7 @@ class Diffuser(hk.Module):
     evoformer: 'Evoformer.Config' = base_config.autocreate()
     global_config: model_config.GlobalConfig = base_config.autocreate()
     heads: 'Diffuser.HeadsConfig' = base_config.autocreate()
-    
     num_recycles: int = 10
-    print(f"Recycling the model {num_recycles}x")
 
   def __init__(self, config: Config, name: str = 'diffuser'):
     super().__init__(name=name)
@@ -392,16 +338,7 @@ class Diffuser(hk.Module):
     pred_structure = get_predicted_structure(result=result, batch=batch)
 
     num_tokens = batch.token_features.seq_length.item()
-    
-    '''print("-"*30)
-    
-    print("The asym_id from the batch token")
-    print(batch.token_features.asym_id[:num_tokens])
-    print("Full PAE:")
-    print(result['pae_logits'][:3])'''
-    
-    
-    
+
     pae_single_mask = np.tile(
         batch.frames.mask[:, None],
         [1, batch.frames.mask.shape[0]],
@@ -420,13 +357,6 @@ class Diffuser(hk.Module):
         pae_single_mask=pae_single_mask,
         interface=True,
     )
-    
-    
-    
-    
-    pitm = _compute_pitm(result = result, passed_asym_id = batch.token_features.asym_id)
-    interface_similarity_score = _compute_pIS(result = result, passed_asym_id = batch.token_features.asym_id)
-
     ptm_iptm_average = 0.8 * iptm + 0.2 * ptm
 
     asym_ids = batch.token_features.asym_id[:num_tokens]
@@ -436,7 +366,7 @@ class Diffuser(hk.Module):
     if len(np.unique(asym_ids[:num_tokens])) > 1:
       # There is more than one chain, hence interface pTM (i.e. ipTM) defined,
       # so use it.
-      ranking_confidence = interface_similarity_score
+      ranking_confidence = ptm_iptm_average
     else:
       # There is only one chain, hence ipTM=NaN, so use just pTM.
       ranking_confidence = ptm
@@ -494,25 +424,7 @@ class Diffuser(hk.Module):
     iptm_xchain = confidences.get_iptm_xchain(chain_pair_iptm)
 
     predicted_distance_errors = result['average_pde']
-    
-    
-    
-    
-    data_to_write = {
-    'asym_id': result['asym_id'],
-    'atom_positions': result['diffusion_samples']['atom_positions'],
-    'atom_mask': result['diffusion_samples']['mask'],
-    'bin_centers': result['bin_centers'], 
-    'full_pae': result['full_pae'], 
-    'pae_logits':result['pae_logits']
-    }
 
-    def convert_ndarray_to_list(obj):
-      if isinstance(obj, np.ndarray):
-          return obj.tolist()
-      raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
-
-    
     # Computing solvent accessible area with dssp can be slow for large
     # structures with lots of chains, so we parallelize the call.
     pred_structures = pred_structure.unstack()
@@ -526,53 +438,45 @@ class Diffuser(hk.Module):
       )
 
     for idx, pred_structure in enumerate(pred_structures):
-        ranking_score = confidences.get_IS_ranking_score(
-            ptm=ptm[idx],
-            IS_score=interface_similarity_score[idx]['score'],
-            fraction_disordered_=fraction_disordered[idx],
-            has_clash_=has_clash[idx],
-        )
-        
-        yield base_model.InferenceResult(
-            predicted_structure=pred_structure,
-            numerical_data={
-                'full_pde': result['full_pde'][idx, :num_tokens, :num_tokens],
-                'full_pae': result['full_pae'][idx, :num_tokens, :num_tokens],
-                'contact_probs': contact_probs[:num_tokens, :num_tokens],
-            },
-            metadata={
-                'predicted_distance_error': predicted_distance_errors[idx],
-                'fraction_disordered': fraction_disordered[idx],
-                'has_clash': has_clash[idx],
-                'predicted_tm_score': ptm[idx],
-                'interface_predicted_tm_score': iptm[idx],
-                'chain_pair_pde_mean': chain_pair_pde_mean[idx],
-                'chain_pair_pde_min': chain_pair_pde_min[idx],
-                'chain_pair_pae_min': chain_pair_pae_min[idx],
-                'ptm': ptm[idx],
-                'iptm': iptm[idx],
-                'ptm_iptm_average': ptm_iptm_average[idx],
-                'interface_similarity_score': interface_similarity_score[idx],
-                'pitm': pitm[idx],
-                'intra_chain_single_pde': intra_chain_single_pde[idx],
-                'cross_chain_single_pde': cross_chain_single_pde[idx],
-                'pae_ichain': pae_metrics['pae_ichain'][idx],
-                'pae_xchain': pae_metrics['pae_xchain'][idx],
-                'ranking_confidence': ranking_confidence[idx],
-                'ranking_confidence_pae': ranking_confidence_pae[idx],
-                'chain_pair_iptm': chain_pair_iptm[idx],
-                'iptm_ichain': iptm_ichain[idx],
-                'iptm_xchain': iptm_xchain[idx],
-                'token_chain_ids': chain_ids,
-                'token_res_ids': res_ids,
-                'asym_id': result['asym_id'], 
-                'atom_positions': result['diffusion_samples']['atom_positions'],
-                'atom_mask':  result['diffusion_samples']['mask'],
-                'bin_centers': result['bin_centers'], 
-                'ranking_score': ranking_score
-                
-            },
-            model_id=result['__identifier__'],
+      ranking_score = confidences.get_ranking_score(
+          ptm=ptm[idx],
+          iptm=iptm[idx],
+          fraction_disordered_=fraction_disordered[idx],
+          has_clash_=has_clash[idx],
+      )
+      yield base_model.InferenceResult(
+          predicted_structure=pred_structure,
+          numerical_data={
+              'full_pde': result['full_pde'][idx, :num_tokens, :num_tokens],
+              'full_pae': result['full_pae'][idx, :num_tokens, :num_tokens],
+              'contact_probs': contact_probs[:num_tokens, :num_tokens],
+          },
+          metadata={
+              'predicted_distance_error': predicted_distance_errors[idx],
+              'ranking_score': ranking_score,
+              'fraction_disordered': fraction_disordered[idx],
+              'has_clash': has_clash[idx],
+              'predicted_tm_score': ptm[idx],
+              'interface_predicted_tm_score': iptm[idx],
+              'chain_pair_pde_mean': chain_pair_pde_mean[idx],
+              'chain_pair_pde_min': chain_pair_pde_min[idx],
+              'chain_pair_pae_min': chain_pair_pae_min[idx],
+              'ptm': ptm[idx],
+              'iptm': iptm[idx],
+              'ptm_iptm_average': ptm_iptm_average[idx],
+              'intra_chain_single_pde': intra_chain_single_pde[idx],
+              'cross_chain_single_pde': cross_chain_single_pde[idx],
+              'pae_ichain': pae_metrics['pae_ichain'][idx],
+              'pae_xchain': pae_metrics['pae_xchain'][idx],
+              'ranking_confidence': ranking_confidence[idx],
+              'ranking_confidence_pae': ranking_confidence_pae[idx],
+              'chain_pair_iptm': chain_pair_iptm[idx],
+              'iptm_ichain': iptm_ichain[idx],
+              'iptm_xchain': iptm_xchain[idx],
+              'token_chain_ids': chain_ids,
+              'token_res_ids': res_ids,
+          },
+          model_id=result['__identifier__'],
       )
 
 

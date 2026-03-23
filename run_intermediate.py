@@ -20,12 +20,13 @@ https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 """
 
 from collections.abc import Callable, Iterable, Sequence
+import os
+import sys
 import csv
 import dataclasses
 import datetime
 import functools
 import multiprocessing
-import os
 import pathlib
 import shutil
 import string
@@ -51,14 +52,18 @@ from alphafold3.model import params
 from alphafold3.model import post_processing
 from alphafold3.model.components import base_model
 from alphafold3.model.components import utils
-from alphafold3.model.diffusion import model as diffusion_model
+from alphafold3.model import model
 import haiku as hk
 import jax
 from jax import numpy as jnp
 import numpy as np
 
-_DEFAULT_DB_DIR = pathlib.Path("/xcfhome/jzlu/Software/AF3_mmseqs2/public_databases")
-_DEFAULT_MODEL_DIR = pathlib.Path('/xcfhome/jzlu/Software/AF3_mmseqs2/models')
+_DEFAULT_MODEL_DIR = pathlib.Path('/sfs/home/lujianzhang/Software/AF3_mmseqs/AF3_paras')
+_DEFAULT_DB_DIR = pathlib.Path('/data1/xuchunfu_ssd1/ljz/Database/')
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+  sys.path.insert(0, SCRIPT_DIR)
+  
 
 # Input and output paths.
 _JSON_PATH = flags.DEFINE_string(
@@ -76,22 +81,25 @@ _OUTPUT_DIR = flags.DEFINE_string(
     None,
     'Path to a directory where the results will be saved.',
 )
-MODEL_DIR = flags.DEFINE_string(
+
+_MODEL_DIR = flags.DEFINE_string(
     'model_dir',
     _DEFAULT_MODEL_DIR.as_posix(),
     'Path to the model to use for inference.',
 )
 
-# Control which stages to run.
-_RUN_DATA_PIPELINE = flags.DEFINE_bool(
-    'run_data_pipeline',
-    True,
-    'Whether to run the data pipeline on the fold inputs.',
-)
-_RUN_INFERENCE = flags.DEFINE_bool(
-    'run_inference',
-    True,
-    'Whether to run inference on the fold inputs.',
+_FLASH_ATTENTION_IMPLEMENTATION = flags.DEFINE_enum(
+    'flash_attention_implementation',
+    default='triton',
+    enum_values=['triton', 'cudnn', 'xla'],
+    help=(
+        "Flash attention implementation to use. 'triton' and 'cudnn' uses a"
+        ' Triton and cuDNN flash attention implementation, respectively. The'
+        ' Triton kernel is fastest and has been tested more thoroughly. The'
+        " Triton and cuDNN kernels require Ampere GPUs or later. 'xla' uses an"
+        ' XLA attention implementation (no flash attention) and is portable'
+        ' across GPU devices.'
+    ),
 )
 
 # Binary paths.
@@ -119,6 +127,31 @@ _HMMBUILD_BINARY_PATH = flags.DEFINE_string(
     'hmmbuild_binary_path',
     shutil.which('hmmbuild'),
     'Path to the Hmmbuild binary.',
+)
+
+# Define the user-custom database path for MSA search.
+_MMSEQS2_BINARY_PATH = flags.DEFINE_string(
+    'mmseqs2_binary_path',
+    'mmseqs',
+    'MMseqs2 binary path, used for protein MSA search.',
+)
+
+_MMSEQS2_N_CPU = flags.DEFINE_integer(
+    'mmseqs2_n_cpu',
+    min(multiprocessing.cpu_count(), 16),
+    'Number of CPUs to use for MMseqs2. Default to min(cpu_count, 16).',
+)
+
+# Control which stages to run.
+_RUN_DATA_PIPELINE = flags.DEFINE_bool(
+    'run_data_pipeline',
+    True,
+    'Whether to run the data pipeline on the fold inputs.',
+)
+_RUN_INFERENCE = flags.DEFINE_bool(
+    'run_inference',
+    True,
+    'Whether to run inference on the fold inputs.',
 )
 
 # Database paths.
@@ -191,20 +224,13 @@ _NHMMER_N_CPU = flags.DEFINE_integer(
     ' beyond 8 CPUs provides very little additional speedup.',
 )
 
-# Template search configuration.
-_MAX_TEMPLATE_DATE = flags.DEFINE_string(
-    'max_template_date',
-    '2021-09-30',  # By default, use the date from the AlphaFold 3 paper.
-    'Maximum template release date to consider. Format: YYYY-MM-DD. All '
-    'templates released after this date will be ignored.',
-)
-
 # JAX inference performance tuning.
 _JAX_COMPILATION_CACHE_DIR = flags.DEFINE_string(
     'jax_compilation_cache_dir',
     None,
     'Path to a directory for the JAX compilation cache.',
 )
+
 _BUCKETS = flags.DEFINE_list(
     'buckets',
     # pyformat: disable
@@ -215,23 +241,61 @@ _BUCKETS = flags.DEFINE_list(
     ' For any input with more tokens than the largest bucket size, a new bucket'
     ' is created for exactly that number of tokens.',
 )
-_FLASH_ATTENTION_IMPLEMENTATION = flags.DEFINE_enum(
-    'flash_attention_implementation',
-    default='triton',
-    enum_values=['triton', 'cudnn', 'xla'],
-    help=(
-        "Flash attention implementation to use. 'triton' and 'cudnn' uses a"
-        ' Triton and cuDNN flash attention implementation, respectively. The'
-        ' Triton kernel is fastest and has been tested more thoroughly. The'
-        " Triton and cuDNN kernels require Ampere GPUs or later. 'xla' uses an"
-        ' XLA attention implementation (no flash attention) and is portable'
-        ' across GPU devices.'
-    ),
+
+# Template search configuration.
+_MAX_TEMPLATE_DATE = flags.DEFINE_string(
+    'max_template_date',
+    '2021-09-30',  # By default, use the date from the AlphaFold 3 paper.
+    'Maximum template release date to consider. Format: YYYY-MM-DD. All '
+    'templates released after this date will be ignored.',
 )
+
+_CONFORMER_MAX_ITERATIONS = flags.DEFINE_integer(
+    'conformer_max_iterations',
+    None,  # Default to RDKit default parameters value.
+    'Optional override for maximum number of iterations to run for RDKit '
+    'conformer search.',
+)
+
+# _GPU_DEVICE = flags.DEFINE_integer(
+#     'gpu_device',
+#     0,
+#     'Optional override for the GPU device to use for inference. Defaults to the'
+#     ' 1st GPU on the system. Useful on multi-GPU systems to pin each run to a'
+#     ' specific GPU.',
+# )
+
 _NUM_DIFFUSION_SAMPLES = flags.DEFINE_integer(
     'num_diffusion_samples',
     5,
     'Number of diffusion samples to generate.',
+    lower_bound=1,
+)
+
+_NUM_RECYCLES = flags.DEFINE_integer(
+    'num_recycles',
+    10,
+    'Number of recycles to use during inference.',
+    lower_bound=1,
+)
+
+_NUM_SEEDS = flags.DEFINE_integer(
+    'num_seeds',
+    None,
+    'Number of seeds to use for inference. If set, only a single seed must be'
+    ' provided in the input JSON. AlphaFold 3 will then generate random seeds'
+    ' in sequence, starting from the single seed specified in the input JSON.'
+    ' The full input JSON produced by AlphaFold 3 will include the generated'
+    ' random seeds. If not set, AlphaFold 3 will use the seeds as provided in'
+    ' the input JSON.',
+    lower_bound=1,
+)
+
+# Output controls.
+_SAVE_EMBEDDINGS = flags.DEFINE_bool(
+    'save_embeddings',
+    False,
+    'Whether to save the final trunk single and pair embeddings in the output.',
 )
 
 ############# Below are args for custom version #################
@@ -240,19 +304,6 @@ _TEMPLATE_SEARCH = flags.DEFINE_bool(
     'template_search',
     True,
     'Whether to use template search or not. Default is True.'
-)
-
-# Define the user-custom database path for MSA search.
-_MMSEQS2_BINARY_PATH = flags.DEFINE_string(
-    'mmseqs2_binary_path',
-    'mmseqs',
-    'MMseqs2 binary path, used for protein MSA search.',
-)
-
-_MMSEQS2_N_CPU = flags.DEFINE_integer(
-    'mmseqs2_n_cpu',
-    min(multiprocessing.cpu_count(), 16),
-    'Number of CPUs to use for MMseqs2. Default to min(cpu_count, 16).',
 )
 
 _CUSTOM_MSA_DATABASE_PATH = flags.DEFINE_multi_string(
@@ -288,42 +339,21 @@ _DEFAULT_MSA_DATABASE = flags.DEFINE_list(
 )
 
 
-class ConfigurableModel(Protocol):
-  """A model with a nested config class."""
-
-  class Config(base_config.BaseConfig):
-    ...
-
-  def __call__(self, config: Config) -> Self:
-    ...
-
-  @classmethod
-  def get_inference_result(
-      cls: Self,
-      batch: features.BatchDict,
-      result: base_model.ModelResult,
-      target_name: str = '',
-  ) -> Iterable[base_model.InferenceResult]:
-    ...
-
-
-ModelT = TypeVar('ModelT', bound=ConfigurableModel)
-
-
 def make_model_config(
     *,
-    model_class: type[ModelT] = diffusion_model.Diffuser,
     flash_attention_implementation: attention.Implementation = 'triton',
     num_diffusion_samples: int = 5,
-):
+    num_recycles: int = 10,
+    return_embeddings: bool = False,
+) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
-  config = model_class.Config()
-  if hasattr(config, 'global_config'):
-    config.global_config.flash_attention_implementation = (
-        flash_attention_implementation
-    )
-  if hasattr(config, 'heads'):
-    config.heads.diffusion.eval.num_samples = num_diffusion_samples
+  config = model.Model.Config()
+  config.global_config.flash_attention_implementation = (
+      flash_attention_implementation
+  )
+  config.heads.diffusion.eval.num_samples = num_diffusion_samples
+  config.num_recycles = num_recycles
+  config.return_embeddings = return_embeddings
   return config
 
 
@@ -332,12 +362,10 @@ class ModelRunner:
 
   def __init__(
       self,
-      model_class: ConfigurableModel,
       config: base_config.BaseConfig,
       device: jax.Device,
       model_dir: pathlib.Path,
   ):
-    self._model_class = model_class
     self._model_config = config
     self._device = device
     self._model_dir = model_dir
@@ -352,13 +380,10 @@ class ModelRunner:
       self,
   ) -> Callable[[jnp.ndarray, features.BatchDict], base_model.ModelResult]:
     """Loads model parameters and returns a jitted model forward pass."""
-    assert isinstance(self._model_config, self._model_class.Config)
 
     @hk.transform
     def forward_fn(batch):
-      result = self._model_class(self._model_config)(batch)
-      result['__identifier__'] = self.model_params['__meta__']['__identifier__']
-      return result
+      return model.Model(self._model_config)(batch)
 
     return functools.partial(
         jax.jit(forward_fn.apply, device=self._device), self.model_params
@@ -381,7 +406,9 @@ class ModelRunner:
         lambda x: x.astype(jnp.float32) if x.dtype == jnp.bfloat16 else x,
         result,
     )
-    result['__identifier__'] = result['__identifier__'].tobytes()
+    result = dict(result)
+    identifier = self.model_params['__meta__']['__identifier__'].tobytes()
+    result['__identifier__'] = identifier
     return result
 
   def extract_structures(
@@ -396,6 +423,17 @@ class ModelRunner:
             batch=batch, result=result, target_name=target_name
         )
     )
+  def extract_embeddings(
+            self,
+            result: model.ModelResult,
+    ) -> dict[str, np.ndarray] | None:
+        """Extracts embeddings from model outputs."""
+        embeddings = {}
+        if 'single_embeddings' in result:
+            embeddings['single_embeddings'] = result['single_embeddings']
+        if 'pair_embeddings' in result:
+            embeddings['pair_embeddings'] = result['pair_embeddings']
+        return embeddings or None
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -412,12 +450,14 @@ class ResultsForSeed:
   seed: int
   inference_results: Sequence[base_model.InferenceResult]
   full_fold_input: folding_input.Input
+  embeddings: dict[str, np.ndarray] | None = None
 
 
 def predict_structure(
     fold_input: folding_input.Input,
     model_runner: ModelRunner,
     buckets: Sequence[int] | None = None,
+    conformer_max_iterations: int | None = None,
 ) -> Sequence[ResultsForSeed]:
   """Runs the full inference pipeline to predict structures for each seed."""
 
@@ -425,7 +465,11 @@ def predict_structure(
   featurisation_start_time = time.time()
   ccd = chemical_components.cached_ccd(user_ccd=fold_input.user_ccd)
   featurised_examples = featurisation.featurise_input(
-      fold_input=fold_input, buckets=buckets, ccd=ccd, verbose=True
+      fold_input=fold_input,
+      buckets=buckets,
+      ccd=ccd,
+      verbose=True,
+      conformer_max_iterations=conformer_max_iterations,
   )
   print(
       f'Featurising data for seeds {fold_input.rng_seeds} took '
@@ -434,34 +478,38 @@ def predict_structure(
   all_inference_start_time = time.time()
   all_inference_results = []
   for seed, example in zip(fold_input.rng_seeds, featurised_examples):
-    print(f'Running model inference for seed {seed}...')
-    inference_start_time = time.time()
-    rng_key = jax.random.PRNGKey(seed)
-    result = model_runner.run_inference(example, rng_key)
-    print(
-        f'Running model inference for seed {seed} took '
-        f' {time.time() - inference_start_time:.2f} seconds.'
-    )
-    print(f'Extracting output structures (one per sample) for seed {seed}...')
-    extract_structures = time.time()
-    inference_results = model_runner.extract_structures(
-        batch=example, result=result, target_name=fold_input.name
-    )
-    print(
-        f'Extracting output structures (one per sample) for seed {seed} took '
-        f' {time.time() - extract_structures:.2f} seconds.'
-    )
-    all_inference_results.append(
-        ResultsForSeed(
-            seed=seed,
-            inference_results=inference_results,
-            full_fold_input=fold_input,
-        )
-    )
-    print(
-        'Running model inference and extracting output structures for seed'
-        f' {seed} took  {time.time() - inference_start_time:.2f} seconds.'
-    )
+      print(f'Running model inference for seed {seed}...')
+      inference_start_time = time.time()
+      rng_key = jax.random.PRNGKey(seed)
+      result = model_runner.run_inference(example, rng_key)
+      print(
+          f'Running model inference for seed {seed} took '
+          f' {time.time() - inference_start_time:.2f} seconds.'
+      )
+      print(f'Extracting output structures (one per sample) for seed {seed}...')
+      extract_structures = time.time()
+      inference_results = model_runner.extract_structures(
+          batch=example, result=result, target_name=fold_input.name
+      )
+      print(
+          f'Extracting output structures (one per sample) for seed {seed} took '
+          f' {time.time() - extract_structures:.2f} seconds.'
+      )
+
+      embeddings = model_runner.extract_embeddings(result)
+
+      all_inference_results.append(
+          ResultsForSeed(
+              seed=seed,
+              inference_results=inference_results,
+              full_fold_input=fold_input,
+              embeddings=embeddings
+          )
+      )
+      print(
+          'Running model inference and extracting output structures for seed'
+          f' {seed} took  {time.time() - inference_start_time:.2f} seconds.'
+      )
   print(
       'Running model inference and extracting output structures for seeds'
       f' {fold_input.rng_seeds} took '
@@ -487,40 +535,50 @@ def write_outputs(
     output_dir: os.PathLike[str] | str,
     job_name: str,
 ) -> None:
-  """Writes outputs to the specified output directory."""
-  ranking_scores = []
-  max_ranking_score = None
-  max_ranking_result = None
+    """Writes outputs to the specified output directory."""
+    ranking_scores = []
+    max_ranking_score = None
+    max_ranking_result = None
 
+    output_terms = (
+            pathlib.Path(alphafold3.cpp.__file__).parent / 'OUTPUT_TERMS_OF_USE.md'
+    ).read_text()
 
+    os.makedirs(output_dir, exist_ok=True)
+    for results_for_seed in all_inference_results:
+        seed = results_for_seed.seed
+        for sample_idx, result in enumerate(results_for_seed.inference_results):
+            sample_dir = os.path.join(output_dir, f'seed-{seed}_sample-{sample_idx}')
+            os.makedirs(sample_dir, exist_ok=True)
+            post_processing.write_output(
+                inference_result=result, output_dir=sample_dir
+            )
+            ranking_score = float(result.metadata['ranking_score'])
+            ranking_scores.append((seed, sample_idx, ranking_score))
+            if max_ranking_score is None or ranking_score > max_ranking_score:
+                max_ranking_score = ranking_score
+                max_ranking_result = result
+        if embeddings := results_for_seed.embeddings:
+            embeddings_dir = os.path.join(output_dir, f'seed-{seed}_embeddings')
+            os.makedirs(embeddings_dir, exist_ok=True)
+            post_processing.write_embeddings(
+                embeddings=embeddings, output_dir=embeddings_dir
+            )
 
-  os.makedirs(output_dir, exist_ok=True)
-  for results_for_seed in all_inference_results:
-    seed = results_for_seed.seed
-    for sample_idx, result in enumerate(results_for_seed.inference_results):
-      sample_dir = os.path.join(output_dir, f'seed-{seed}_sample-{sample_idx}')
-      os.makedirs(sample_dir, exist_ok=True)
-      post_processing.write_output(
-          inference_result=result, output_dir=sample_dir
-      )
-      ranking_score = float(result.metadata['ranking_score'])
-      ranking_scores.append((seed, sample_idx, ranking_score))
-      if max_ranking_score is None or ranking_score > max_ranking_score:
-        max_ranking_score = ranking_score
-        max_ranking_result = result
-
-  if max_ranking_result is not None:  # True iff ranking_scores non-empty.
-    post_processing.write_output(
-        inference_result=max_ranking_result,
-        output_dir=output_dir,
-        name=job_name,
-    )
-    # Save csv of ranking scores with seeds and sample indices, to allow easier
-    # comparison of ranking scores across different runs.
-    with open(os.path.join(output_dir, 'ranking_scores.csv'), 'wt') as f:
-      writer = csv.writer(f)
-      writer.writerow(['seed', 'sample', 'ranking_score'])
-      writer.writerows(ranking_scores)
+    if max_ranking_result is not None:  # True if ranking_scores non-empty.
+        post_processing.write_output(
+            inference_result=max_ranking_result,
+            output_dir=output_dir,
+            # The output terms of use are the same for all seeds/samples.
+            terms_of_use=output_terms,
+            name=job_name,
+        )
+        # Save csv of ranking scores with seeds and sample indices, to allow easier
+        # comparison of ranking scores across different runs.
+        with open(os.path.join(output_dir, 'ranking_scores.csv'), 'wt') as f:
+            writer = csv.writer(f)
+            writer.writerow(['seed', 'sample', 'ranking_score'])
+            writer.writerows(ranking_scores)
 
 
 @overload
@@ -556,6 +614,8 @@ def replace_db_dir(path_with_db_dir: str, db_dirs: Sequence[str]) -> str:
     raise FileNotFoundError(
         f'{path_with_db_dir} with ${{DB_DIR}} not found in any of {db_dirs}.'
     )
+  else:
+    pass
   if not os.path.exists(path_with_db_dir):
     raise FileNotFoundError(f'{path_with_db_dir} does not exist.')
   return path_with_db_dir
@@ -567,6 +627,7 @@ def process_fold_input(
     model_runner: ModelRunner | None,
     output_dir: os.PathLike[str] | str,
     buckets: Sequence[int] | None = None,
+    conformer_max_iterations: int | None = None,
 ) -> folding_input.Input | Sequence[ResultsForSeed]:
   """Runs data pipeline and/or inference on a single fold input.
 
@@ -581,6 +642,8 @@ def process_fold_input(
       number of tokens. If not None, must be a sequence of at least one integer,
       in strictly increasing order. Will raise an error if the number of tokens
       is more than the largest bucket size.
+    conformer_max_iterations: Optional override for maximum number of iterations
+      to run for RDKit conformer search.
 
   Returns:
     The processed fold input, or the inference results for each seed.
@@ -630,6 +693,7 @@ def process_fold_input(
         fold_input=fold_input,
         model_runner=model_runner,
         buckets=buckets,
+        conformer_max_iterations=conformer_max_iterations,
     )
     print(
         f'Writing outputs for {fold_input.name} for seed(s)'
@@ -780,29 +844,37 @@ def main(_):
         
     print('Building model from scratch...')
     model_runner = ModelRunner(
-        model_class=diffusion_model.Diffuser,
-        config=make_model_config(
-            flash_attention_implementation=typing.cast(
-                attention.Implementation, _FLASH_ATTENTION_IMPLEMENTATION.value
-            ),
-            num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
+      config=make_model_config(
+        flash_attention_implementation=typing.cast(
+          attention.Implementation, _FLASH_ATTENTION_IMPLEMENTATION.value
+          ),
+        num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
+        num_recycles=_NUM_RECYCLES.value,
+        return_embeddings=_SAVE_EMBEDDINGS.value,
         ),
-        device=gpu_devices[0],
-        model_dir=pathlib.Path(MODEL_DIR.value),
-    )
+      device=gpu_devices[0],
+      model_dir=pathlib.Path(_MODEL_DIR.value),
+  )
   else:
     print('Skipping running model inference.')
     model_runner = None
 
+  print(f'Processing fold inputs.')
   num_fold_inputs = 0
   for fold_input in fold_inputs:
     print(f'Processing fold input #{num_fold_inputs + 1}')
+    if _NUM_SEEDS.value is not None:
+            print(
+                f'Expanding fold input {fold_input.name} to {_NUM_SEEDS.value} seeds'
+            )
+            fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
     process_fold_input(
         fold_input=fold_input,
         data_pipeline_config=data_pipeline_config,
         model_runner=model_runner,
         output_dir=os.path.join(_OUTPUT_DIR.value, fold_input.sanitised_name()),
         buckets=tuple(int(bucket) for bucket in _BUCKETS.value),
+        conformer_max_iterations=_CONFORMER_MAX_ITERATIONS.value,
     )
     num_fold_inputs += 1
 

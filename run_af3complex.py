@@ -5,6 +5,7 @@ import fcntl
 import os
 import shutil
 import argparse
+import sys
 
 def parse_arguments():
     def str2bool(v):
@@ -111,8 +112,8 @@ def main():
     input_json_type = args.input_json_type
     run_data_pipeline = args.run_data_pipeline
     run_inference = args.run_inference
-    mmseqs_binary_path = args.mmseqs2_binary_path
-    mmseqs_n_cpu = args.mmseqs_n_cpu
+    mmseqs2_binary_path = args.mmseqs2_binary_path
+    mmseqs2_n_cpu = args.mmseqs2_n_cpu
     template_search = args.template_search
     custom_msa_database_path = args.custom_msa_database_path
     custom_template_fasta_path = args.custom_template_fasta_path
@@ -120,6 +121,11 @@ def main():
     default_msa_database = args.default_msa_database    
     new_temp_file_path = None
     num_diffusion_samples = args.num_diffusion_samples
+    
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    intermediate_script = os.path.join(script_dir, 'run_intermediate.py')
+    child_env = os.environ.copy()
+    child_env['PYTHONPATH'] = script_dir + os.pathsep + child_env.get('PYTHONPATH', '')
     
     #locates the file containing the input proteins. 
     processing_file = get_processing_file_path(json_file_path)
@@ -148,15 +154,15 @@ def main():
 
             temp_file_path = temp_file.name 
         command = [
-            "python", "/xcfhome/jzlu/Software/AF3Complex_mmseqs2/run_intermediate.py",
+            sys.executable, intermediate_script,
             f"--json_path={temp_file_path}",
             f"--model_dir={model_dir}",
             f"--db_dir={db_dir}",
             f"--output_dir={output_dir}",
             f"--run_data_pipeline={run_data_pipeline}",
             f"--run_inference={run_inference}",
-            f"--mmseqs_binary_path={mmseqs_binary_path}",
-            f"--mmseqs_n_cpu={mmseqs_n_cpu}",
+            f"--mmseqs2_binary_path={mmseqs2_binary_path}",
+            f"--mmseqs2_n_cpu={mmseqs2_n_cpu}",
             f"--template_search={template_search}",
             f"--default_msa_database={','.join(default_msa_database) if isinstance(default_msa_database, list) else default_msa_database}",
             f"--num_diffusion_samples={num_diffusion_samples}"    
@@ -173,7 +179,7 @@ def main():
             add_to_processing(processing_file, individual_json['name'])
             
             # runs the command to generate the protein structures. 
-            subprocess.run(command, check=True)
+            subprocess.run(command, check=True, cwd=script_dir, env=child_env)
             print(f"First model successfully generated for {individual_json['name']}")
 
             if contains_ligand:
@@ -195,15 +201,15 @@ def main():
                     print(f"Generating a secondary model for {individual_json['name']}")
 
                     second_command = [
-                        "python", "/xcfhome/jzlu/Software/AF3Complex_mmseqs2/run_intermediate.py",
+                        sys.executable, intermediate_script,
                         f"--json_path={new_temp_file_path}",
                         f"--model_dir={model_dir}",
                         f"--db_dir={db_dir}",
                         f"--output_dir={output_dir}",
                         f"--run_data_pipeline={run_data_pipeline}",
                         f"--run_inference={run_inference}",
-                        f"--mmseqs_binary_path={mmseqs_binary_path}",
-                        f"--mmseqs_n_cpu={mmseqs_n_cpu}",
+                        f"--mmseqs2_binary_path={mmseqs2_binary_path}",
+                        f"--mmseqs2_n_cpu={mmseqs2_n_cpu}",
                         f"--template_search={template_search}",
                         f"--default_msa_database={','.join(default_msa_database) if isinstance(default_msa_database, list) else default_msa_database}",
                         f"--num_diffusion_samples={num_diffusion_samples}"
@@ -217,7 +223,7 @@ def main():
                         second_command.append(f"--custom_template_cif_dir={custom_template_cif_dir}")
             
                     # generates a secondary model for the protein without ligands or ions. 
-                    subprocess.run(second_command, check=True)
+                    subprocess.run(second_command, check=True, cwd=script_dir, env=child_env)
                     print(f"Second model successfully generated for {individual_json['name']}")
                     os.remove(new_temp_file_path)
         except subprocess.CalledProcessError as e:

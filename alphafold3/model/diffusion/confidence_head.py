@@ -216,7 +216,6 @@ class ConfidenceHead(hk.Module):
       pae = jnp.sum(pae_probs * bin_centers, axis=-1) * pair_mask_bool
       pae_outputs.update({
           'full_pae': pae,
-          'pae_logits': pae_logits
       })
 
     # The pTM is computed outside of bfloat16 context.
@@ -229,15 +228,9 @@ class ConfidenceHead(hk.Module):
             pae_probs=pae_probs,
         )
     )
-    #Modification: Introducing more values that will be accessible during the calculation of confidence metrics. These values will 
-    #be accessible by accessing the values in the result dictionary. The full_pae is what is needed to calculated pae_probs. 
     pae_outputs.update({
         'tmscore_adjusted_pae_global': tmscore_adjusted_pae_global,
         'tmscore_adjusted_pae_interface': tmscore_adjusted_pae_interface,
-        'asym_id':asym_id,
-        'seq_mask': seq_mask, 
-        'pair_mask_bool': pair_mask_bool,
-        'bin_centers':bin_centers
     })
     single_act = single_act.astype('float32')
 
@@ -293,9 +286,7 @@ class ConfidenceHead(hk.Module):
       # Yang & Skolnick "Scoring function for automated
       # assessment of protein structure template quality" 2004.
       d0 = 1.24 * (clipped_num_res - 15) ** (1.0 / 3) - 1.8
-      
 
-      
       # Make compatible with [num_tokens, num_tokens, num_bins]
       d0 = d0[:, :, None]
       bin_centers = bin_centers[None, None, :]

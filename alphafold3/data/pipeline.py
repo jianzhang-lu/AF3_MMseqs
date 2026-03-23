@@ -521,8 +521,8 @@ class DataPipeline:
     has_templates = not self._template_search
     
     #Modification: An additional statement has been added that accesses a version of the _get_protein_msa_and_templates function that does not return paired MSAs
-    
-    if not has_unpaired_msa and has_paired_msa and not chain.templates:
+    if not has_unpaired_msa and not has_paired_msa and not chain.templates:
+      
       # MSA None - search. Templates either [] - don't search, or None - search.
       unpaired_msa, _, template_hits = _get_protein_msa_and_templates_unpaired_only(
         sequence=chain.sequence,
@@ -610,8 +610,10 @@ class DataPipeline:
       paired_msa = chain.paired_msa or empty_msa
       templates = chain.templates
 
-    return dataclasses.replace(
-        chain,
+    return folding_input.ProteinChain(
+        id=chain.id,
+        sequence=chain.sequence,
+        ptms=chain.ptms,
         unpaired_msa=unpaired_msa,
         paired_msa=paired_msa,
         templates=templates,
