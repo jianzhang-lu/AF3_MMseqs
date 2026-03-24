@@ -7,3 +7,6 @@ venv/
 .ipynb_checkpoints/
 ccd.pickle
 .gitignore
+findings.md
+progress.md
+task_plan.md
