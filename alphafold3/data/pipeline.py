@@ -10,6 +10,7 @@
 
 """Functions for running the MSA and template tools for the AlphaFold model."""
 
+from collections.abc import Sequence
 from concurrent import futures
 import dataclasses
 import datetime
@@ -317,6 +318,7 @@ class DataPipelineConfig:
     mmseqs2_n_cpu: Number of CPUs to use for MMseqs2.
     msa_tool: Tool to use for MSA generation (mmseqs2 or jackhmmer).
     mmseqs2_gpu_devices: List of GPU devices to use for MMseqs2 searches.
+    mmseqs2_mode: MMseqs2 pipeline mode ('normal' or 'fast').
   """
 
     # Binary paths.
@@ -349,6 +351,7 @@ class DataPipelineConfig:
     mmseqs2_n_cpu: int = 16
     msa_tool: str = "mmseqs2"
     mmseqs2_gpu_devices: tuple[str, ...] | None = None
+    mmseqs2_mode: str = "normal"
     num_iter: int = 3
 
     # Args for custom version
@@ -663,3 +666,190 @@ class DataPipeline:
       )
 
     return dataclasses.replace(fold_input, chains=processed_chains)
+
+  def process_batch(
+      self, fold_inputs: Sequence[folding_input.Input]
+  ) -> Sequence[folding_input.Input]:
+    """Process multiple fold inputs with batched MMseqs2 MSA search.
+
+    This accelerates the data pipeline when the caller submits multiple inputs
+    (e.g. `run_intermediate.py --input_dir ...`) by:
+      1) Writing all unique protein sequences into one FASTA
+      2) Running MMseqs2 once per database
+      3) Distributing MSA results back to each fold input / chain
+    """
+    if not fold_inputs:
+      return []
+
+    # Batch mode only applies when using MMseqs2 for protein MSAs.
+    if not isinstance(self._uniref90_msa_config.config, msa_config.MMseqs2Config):
+      logging.info("Batch MSA requires MMseqs2; falling back to sequential processing.")
+      return [self.process(fi) for fi in fold_inputs]
+
+    if "na" in self._default_msa_database and self._custom_msa_database_path is None:
+      raise ValueError(
+          'If you do not want to use any default databases for MSA search, you must'
+          ' specify the custom MSA database path.'
+      )
+    if "na" in self._default_msa_database and len(self._default_msa_database) > 1:
+      raise ValueError(
+          'If you do not want to use any default databases for MSA search, you cannot'
+          ' specify other default databases.'
+      )
+
+    # Collect unique sequences that require MSA search.
+    unique_sequences: list[str] = []
+    seq_to_index: dict[str, int] = {}
+    for fold_input in fold_inputs:
+      for chain in fold_input.chains:
+        if isinstance(chain, folding_input.ProteinChain):
+          has_unpaired_msa = chain.unpaired_msa is not None
+          has_paired_msa = chain.paired_msa is not None
+          if (not has_unpaired_msa) and (not has_paired_msa) and (not chain.templates):
+            seq = chain.sequence
+            if seq not in seq_to_index:
+              seq_to_index[seq] = len(unique_sequences)
+              unique_sequences.append(seq)
+
+    if not unique_sequences:
+      logging.info("No protein sequences need MSA search; falling back to sequential processing.")
+      return [self.process(fi) for fi in fold_inputs]
+
+    logging.info(
+        "Batch MSA: collected %d unique protein sequences from %d fold inputs.",
+        len(unique_sequences),
+        len(fold_inputs),
+    )
+
+    # Helper to run a batched MMseqs2 query for one database RunConfig.
+    def _batch_query_a3m(run_cfg: msa_config.RunConfig) -> list[str]:
+      tool = msa.get_msa_tool(run_cfg.config)
+      if not hasattr(tool, "query_many"):
+        raise ValueError("MMseqs2 tool does not support batch querying (query_many).")
+      results = tool.query_many(unique_sequences)  # type: ignore[attr-defined]
+      return [r.a3m for r in results]
+
+    # Run batch MSA searches per database (only those enabled).
+    a3m_by_db: dict[str, list[str]] = {}
+    if "sm" in self._default_msa_database:
+      a3m_by_db["sm"] = _batch_query_a3m(self._small_bfd_msa_config)
+    if "ur" in self._default_msa_database:
+      a3m_by_db["ur"] = _batch_query_a3m(self._uniref90_msa_config)
+    if "up" in self._default_msa_database:
+      a3m_by_db["up"] = _batch_query_a3m(self._uniprot_msa_config)
+    if "mg" in self._default_msa_database:
+      a3m_by_db["mg"] = _batch_query_a3m(self._mgnify_msa_config)
+
+    # Custom databases: run each and then merge into a single custom MSA per sequence.
+    custom_a3ms: list[list[str]] = []
+    if self._custom_msa_database_path is not None:
+      for run_cfg in self._custom_msa_configs:
+        custom_a3ms.append(_batch_query_a3m(run_cfg))
+
+    # Build per-sequence Msa objects for each DB.
+    empty_msa_by_seq = [
+        msa.Msa.from_empty(query_sequence=seq, chain_poly_type=mmcif_names.PROTEIN_CHAIN)
+        for seq in unique_sequences
+    ]
+
+    msa_by_seq_and_db: dict[str, list[msa.Msa]] = {}
+    for db_key in ("ur", "sm", "mg", "up"):
+      if db_key in a3m_by_db:
+        msa_by_seq_and_db[db_key] = [
+            msa.Msa.from_a3m(
+                query_sequence=seq,
+                chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+                a3m=a3m_by_db[db_key][i],
+                deduplicate=False,
+            )
+            for i, seq in enumerate(unique_sequences)
+        ]
+      else:
+        msa_by_seq_and_db[db_key] = empty_msa_by_seq
+
+    # Custom merged MSA per sequence.
+    merged_custom_msa_by_seq: list[msa.Msa] = list(empty_msa_by_seq)
+    if custom_a3ms:
+      for db_a3ms in custom_a3ms:
+        for i, seq in enumerate(unique_sequences):
+          custom_msa_i = msa.Msa.from_a3m(
+              query_sequence=seq,
+              chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+              a3m=db_a3ms[i],
+              deduplicate=False,
+          )
+          merged_custom_msa_by_seq[i] = msa.Msa.from_multiple_msas(
+              [merged_custom_msa_by_seq[i], custom_msa_i],
+              deduplicate=True,
+          )
+
+    processed_fold_inputs: list[folding_input.Input] = []
+    for fold_input in fold_inputs:
+      processed_chains = []
+      for chain in fold_input.chains:
+        match chain:
+          case folding_input.ProteinChain():
+            has_unpaired_msa = chain.unpaired_msa is not None
+            has_paired_msa = chain.paired_msa is not None
+            has_templates = not self._template_search
+            if (not has_unpaired_msa) and (not has_paired_msa) and (not chain.templates):
+              idx = seq_to_index.get(chain.sequence)
+              if idx is None:
+                # Should never happen, but keep the old behavior as fallback.
+                processed_chains.append(self.process_protein_chain(chain))
+                continue
+
+              unpaired_msas = [
+                  msa_by_seq_and_db["ur"][idx],
+                  msa_by_seq_and_db["sm"][idx],
+                  msa_by_seq_and_db["mg"][idx],
+                  msa_by_seq_and_db["up"][idx],
+                  merged_custom_msa_by_seq[idx],
+              ]
+              unpaired_protein_msa = msa.Msa.from_multiple_msas(
+                  msas=unpaired_msas,
+                  deduplicate=True,
+              )
+              unpaired_msa_a3m = unpaired_protein_msa.to_a3m()
+              paired_msa_a3m = msa.Msa.from_empty(
+                  query_sequence=chain.sequence,
+                  chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+              ).to_a3m()
+
+              template_hits = _get_protein_templates(
+                  sequence=chain.sequence,
+                  input_msa_a3m=unpaired_msa_a3m,
+                  run_template_search=not has_templates,
+                  templates_config=self._templates_config,
+                  custom_templates_config=self._custom_templates_config,
+                  pdb_database_path=self._pdb_database_path,
+                  custom_template_cif_dir=self._custom_template_cif_dir,
+              )
+              templates = [
+                  folding_input.Template(
+                      mmcif=struc.to_mmcif(),
+                      query_to_template_map=hit.query_to_hit_mapping,
+                  )
+                  for hit, struc in template_hits.get_hits_with_structures()
+              ]
+
+              processed_chains.append(
+                  folding_input.ProteinChain(
+                      id=chain.id,
+                      sequence=chain.sequence,
+                      ptms=chain.ptms,
+                      unpaired_msa=unpaired_msa_a3m,
+                      paired_msa=paired_msa_a3m,
+                      templates=templates,
+                  )
+              )
+            else:
+              processed_chains.append(self.process_protein_chain(chain))
+          case folding_input.RnaChain():
+            processed_chains.append(self.process_rna_chain(chain))
+          case _:
+            processed_chains.append(chain)
+
+      processed_fold_inputs.append(dataclasses.replace(fold_input, chains=processed_chains))
+
+    return processed_fold_inputs

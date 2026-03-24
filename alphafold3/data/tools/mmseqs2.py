@@ -29,7 +29,11 @@ MODULE_OUTPUT_POS = {
 }
 
 
-def run_mmseqs(mmseqs: Path, params: List[Union[str, Path]]):
+def run_mmseqs(
+    mmseqs: Path,
+    params: List[Union[str, Path]],
+    env: dict[str, str] | None = None,
+):
     module = params[0]
     if module in MODULE_OUTPUT_POS:
         output_pos = MODULE_OUTPUT_POS[module]
@@ -42,7 +46,7 @@ def run_mmseqs(mmseqs: Path, params: List[Union[str, Path]]):
     logger.info(f"Running {mmseqs} {params_log}")
     # hide MMseqs2 verbose paramters list that clogs up the log
     os.environ["MMSEQS_CALL_DEPTH"] = "1"
-    subprocess.check_call([mmseqs] + params)
+    subprocess.check_call([mmseqs] + params, env=env)
 
 
 class MMseqs2(msa_tool.MsaTool):
@@ -57,6 +61,7 @@ class MMseqs2(msa_tool.MsaTool):
         e_value: float = 0.1,
         max_sequences: int = 10000,
         sensitivity: float = 7,
+        mode: str = "normal",
         gpu_devices: tuple[str, ...] | None = None,
         num_iter: int = 3
     ):
@@ -69,6 +74,7 @@ class MMseqs2(msa_tool.MsaTool):
             e_value: E-value cutoff.
             max_sequences: Maximum number of sequences to return.
             sensitivity: Search sensitivity (from -s parameter).
+            mode: Pipeline mode ('normal' or 'fast').
             gpu_devices: List of GPU devices to use (e.g. ["0", "1"]).
         """
         self.binary_path = binary_path
@@ -77,18 +83,21 @@ class MMseqs2(msa_tool.MsaTool):
         self.e_value = e_value
         self.max_sequences = max_sequences
         self.sensitivity = sensitivity
+        if mode not in ("normal", "fast"):
+            raise ValueError(f"Unsupported MMseqs2 mode: {mode}")
+        self.mode = mode
         self.use_gpu = gpu_devices is not None and len(gpu_devices) > 0
         self.gpu_devices = gpu_devices
         self.gpu_db = True
         self.num_iter = num_iter
 
         # 检查数据库文件是否存在
-        # database_path: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04.fa
+        # database_path example: /path/to/public_databases/uniprot_all_2021_04.fa
         if not os.path.exists(self.database_path):
             raise ValueError(f"Database file not found: {self.database_path}")
 
         # 获取数据库所在目录和基础名称
-        ## db_dir = /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/
+        ## db_dir example: /path/to/public_databases/
         db_dir = os.path.dirname(self.database_path)
         
         ## db_basename = uniprot_all_2021_04.fa
@@ -97,13 +106,13 @@ class MMseqs2(msa_tool.MsaTool):
         ## db_name = uniprot_all_2021_04
         db_name = os.path.splitext(db_basename)[0]
         
-        ## mmseqs_dir: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2
+        ## mmseqs_dir example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2
         self.mmseqs_dir = os.path.join(db_dir, f"{db_name}_mmseqs2")
         os.makedirs(self.mmseqs_dir, exist_ok=True)
         
         # 基础数据库文件
-        ## base_db: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
-        ## base_db_type: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04.dbtype
+        ## base_db example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
+        ## base_db_type example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04.dbtype
         self.base_db = os.path.join(self.mmseqs_dir, db_name)
         self.base_db_type = self.base_db + ".dbtype"
 
@@ -115,8 +124,8 @@ class MMseqs2(msa_tool.MsaTool):
             raise ValueError("Current Version: No CPU allowed since the expandable database is established on GPU database")
         
         if self.use_gpu:
-            ## mmseqs_dir: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2
-            ## base_db: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
+            ## mmseqs_dir example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2
+            ## base_db example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
 
             if not os.path.exists(self.base_db + '.dbtype'):
                 raise ValueError(f"No database in {self.mmseqs_dir}, please create first using createdb!")
@@ -131,19 +140,48 @@ class MMseqs2(msa_tool.MsaTool):
     #     index_dir = os.path.join(os.path.dirname(self.database_path), f"{db_name}_mmseqs2_index")
     #     return os.path.join(index_dir, "source.fasta")
 
-    def _gpu_search(
-        self, 
-        query_path: str, 
+    @staticmethod
+    def _clean_a3m_text(a3m: str) -> str:
+        # Remove non-printable characters (like \x00, \u0000, etc.)
+        a3m = re.sub(r'\x00', '', a3m)
+        a3m = re.sub(r'\u0000', '', a3m)
+
+        # Split content by lines and remove any empty lines (including last row if empty)
+        lines = a3m.strip().split('\n')
+        lines = [line.replace('\n', '').replace('\r', '').strip() for line in lines if line.strip() != '']
+
+        # Join cleaned lines back into a string
+        return '\n'.join(lines)
+
+    def _read_unpacked_a3m(self, base_dir: str, idx: int) -> str:
+        unpacked_a3m = os.path.join(base_dir, f"{idx}.a3m")
+        if not os.path.exists(unpacked_a3m) or os.path.getsize(unpacked_a3m) == 0:
+            return ""
+        with open(unpacked_a3m, 'rb') as f:
+            a3m = f.read().decode('utf-8', errors='ignore')
+        cleaned = self._clean_a3m_text(a3m)
+        # Keep the same query header as the single-query path for output stability.
+        lines = cleaned.split("\n")
+        if lines and lines[0].startswith(">"):
+            lines[0] = ">query"
+        return "\n".join(lines)
+
+    def _gpu_search_many(
+        self,
+        query_path: str,
         base_dir: str,
-        target_sequence: str,
-    ) -> msa_tool.MsaToolResult:
-        """Search using GPU-enabled MMseqs2."""
-        ## base_db: /xcfhome/jzlu/Software/AF3_mmseqs2/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
+        target_sequences: Sequence[str],
+    ) -> list[msa_tool.MsaToolResult]:
+        """Search using GPU-enabled MMseqs2 for a batch of query sequences."""
+        ## base_db example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
         
         base_db = self.base_db
         if not base_db:
             logging.error("GPU database not available")
-            return
+            return [
+                msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                for seq in target_sequences
+            ]
         
         query_db = os.path.join(base_dir, "qdb")
         result_db = os.path.join(base_dir, "res")
@@ -160,113 +198,181 @@ class MMseqs2(msa_tool.MsaTool):
                        ["createdb", 
                         query_path, 
                         query_db, 
-                        "--shuffle", "0"])
+                        "--shuffle", "0"],
+                       env=env)
         except subprocess.CalledProcessError:
             logging.error("Create query DB failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
+            return [
+                msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                for seq in target_sequences
+            ]
         
         # 2. Search
         try:
-            run_mmseqs(self.binary_path, 
-                       ["search", 
-                        query_db, 
-                        base_db, 
-                        result_db,
-                        tmp_dir, 
-                        "--threads", str(self.n_cpu),
-                        "--num-iterations", str(self.num_iter),
-                        "--db-load-mode", "2",
-                        "-a",
-                        "-e", "0.1",
-                        "--max-seqs", "10000",
-                        "--gpu", "1", 
-                        "--prefilter-mode", "1"])
+            run_mmseqs(
+                self.binary_path,
+                [
+                    "search",
+                    query_db,
+                    base_db,
+                    result_db,
+                    tmp_dir,
+                    "--threads",
+                    str(self.n_cpu),
+                    "--num-iterations",
+                    str(self.num_iter),
+                    "--db-load-mode",
+                    "2",
+                    "-a",
+                    "-e",
+                    "0.1",
+                    "--max-seqs",
+                    "10000",
+                    "--gpu",
+                    "1",
+                    "--prefilter-mode",
+                    "1",
+                ],
+                env=env,
+            )
         except subprocess.CalledProcessError:
             logging.error("GPU search failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
+            return [
+                msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                for seq in target_sequences
+            ]
         
-        # 3. mvdb & lndb
-        try:
-            run_mmseqs(self.binary_path, 
-                       ["mvdb", 
-                        os.path.join(base_dir, "tmp/latest/profile_1"), 
-                        os.path.join(base_dir, "prof_res")])
-            
-            run_mmseqs(self.binary_path, 
-                       ["lndb", 
-                        os.path.join(base_dir, "qdb_h"), 
-                        os.path.join(base_dir, "prof_res_h")])
-        except subprocess.CalledProcessError:
-            logging.error("Move and link DB failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
-        
-        # 4. Expandaln
-        try:
-            run_mmseqs(self.binary_path, 
-                       ["expandaln", 
-                        query_db,
-                        Path(str(base_db) + '.idx'),
-                        result_db,
-                        Path(str(base_db) + '.idx'),
-                        os.path.join(base_dir, 'res_exp'),
-                        "--db-load-mode", "2",
-                        "--threads", str(self.n_cpu),
-                        "--expansion-mode", "0",
-                        "-e", str(math.inf),
-                        "--expand-filter-clusters", '1',
-                        "--max-seq-id", "0.95"])
-            
-        except subprocess.CalledProcessError:
-            logging.error("Expand result failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
-        
-        # 5. Align
-        try:
-            run_mmseqs(self.binary_path, 
-                       ["align",
+        # 3. (normal mode only) mvdb & lndb & expandaln & align & filterresult
+        result_for_result2msa = result_db
+        if self.mode == "normal":
+            try:
+                run_mmseqs(
+                    self.binary_path,
+                    [
+                        "mvdb",
+                        os.path.join(base_dir, "tmp/latest/profile_1"),
                         os.path.join(base_dir, "prof_res"),
-                        Path(str(base_db) + '.idx'),
-                        os.path.join(base_dir, 'res_exp'),
-                        os.path.join(base_dir, 'res_exp_realign'),
-                        "--db-load-mode", "2",
-                        "-e", "10",
-                        "--max-accept", "100000",
-                        "--threads", str(self.n_cpu),
-                        "--alt-ali", "10",
-                        "-a"])
-            
-        except subprocess.CalledProcessError:
-            logging.error("Align result failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
+                    ],
+                    env=env,
+                )
 
-        # 6. Filter Result
-        try:
-            run_mmseqs(self.binary_path, 
-                       ["filterresult", 
+                run_mmseqs(
+                    self.binary_path,
+                    ["lndb", os.path.join(base_dir, "qdb_h"), os.path.join(base_dir, "prof_res_h")],
+                    env=env,
+                )
+            except subprocess.CalledProcessError:
+                logging.error("Move and link DB failed")
+                return [
+                    msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                    for seq in target_sequences
+                ]
+
+            try:
+                run_mmseqs(
+                    self.binary_path,
+                    [
+                        "expandaln",
                         query_db,
-                        Path(str(base_db) + '.idx'),
-                        os.path.join(base_dir, 'res_exp_realign'),
-                        os.path.join(base_dir, 'res_exp_realign_filter'),
-                        "--db-load-mode", "2",
-                        "--qid", "0",
-                        "--qsc", "0.8",
-                        "--diff", "0",
-                        "--threads", str(self.n_cpu),
-                        "--max-seq-id", "1.0",
-                        "--filter-min-enable", "100"])
-            
-        except subprocess.CalledProcessError:
-            logging.error("Filter result failed")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
-        
-        # 7. Result2msa
+                        Path(str(base_db) + ".idx"),
+                        result_db,
+                        Path(str(base_db) + ".idx"),
+                        os.path.join(base_dir, "res_exp"),
+                        "--db-load-mode",
+                        "2",
+                        "--threads",
+                        str(self.n_cpu),
+                        "--expansion-mode",
+                        "0",
+                        "-e",
+                        str(math.inf),
+                        "--expand-filter-clusters",
+                        "1",
+                        "--max-seq-id",
+                        "0.95",
+                    ],
+                    env=env,
+                )
+            except subprocess.CalledProcessError:
+                logging.error("Expand result failed")
+                return [
+                    msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                    for seq in target_sequences
+                ]
+
+            try:
+                run_mmseqs(
+                    self.binary_path,
+                    [
+                        "align",
+                        os.path.join(base_dir, "prof_res"),
+                        Path(str(base_db) + ".idx"),
+                        os.path.join(base_dir, "res_exp"),
+                        os.path.join(base_dir, "res_exp_realign"),
+                        "--db-load-mode",
+                        "2",
+                        "-e",
+                        "10",
+                        "--max-accept",
+                        "100000",
+                        "--threads",
+                        str(self.n_cpu),
+                        "--alt-ali",
+                        "10",
+                        "-a",
+                    ],
+                    env=env,
+                )
+            except subprocess.CalledProcessError:
+                logging.error("Align result failed")
+                return [
+                    msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                    for seq in target_sequences
+                ]
+
+            try:
+                run_mmseqs(
+                    self.binary_path,
+                    [
+                        "filterresult",
+                        query_db,
+                        Path(str(base_db) + ".idx"),
+                        os.path.join(base_dir, "res_exp_realign"),
+                        os.path.join(base_dir, "res_exp_realign_filter"),
+                        "--db-load-mode",
+                        "2",
+                        "--qid",
+                        "0",
+                        "--qsc",
+                        "0.8",
+                        "--diff",
+                        "0",
+                        "--threads",
+                        str(self.n_cpu),
+                        "--max-seq-id",
+                        "1.0",
+                        "--filter-min-enable",
+                        "100",
+                    ],
+                    env=env,
+                )
+            except subprocess.CalledProcessError:
+                logging.error("Filter result failed")
+                return [
+                    msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                    for seq in target_sequences
+                ]
+
+            result_for_result2msa = os.path.join(base_dir, "res_exp_realign_filter")
+
+        # 4. Result2msa
         result_a3m = os.path.join(base_dir, "result.a3m")
         try:
             run_mmseqs(self.binary_path, 
                        ["result2msa", 
                         query_db,
                         Path(str(base_db) + '.idx'),
-                        os.path.join(base_dir, 'res_exp_realign_filter'),
+                        result_for_result2msa,
                         result_a3m,
                         "--msa-format-mode", "6",
                         "--db-load-mode", "2",
@@ -276,49 +382,45 @@ class MMseqs2(msa_tool.MsaTool):
                         "--diff", "3000",
                         "--qid", "0.0,0.2,0.4,0.6,0.8,1.0",
                         "--qsc", "0",
-                        "--max-seq-id", "0.95"])
+                        "--max-seq-id", "0.95"],
+                       env=env)
             
             if not os.path.exists(result_a3m) or os.path.getsize(result_a3m) == 0:
                 logging.error("No GPU search results found")
-                return msa_tool.MsaToolResult(
-                    a3m="",
-                    target_sequence=target_sequence,
-                    e_value=self.e_value
-                )
+                return [
+                    msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                    for seq in target_sequences
+                ]
                 
         except (subprocess.CalledProcessError, IOError) as e:
             logging.error(f"Result to msa failed: {e}")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
+            return [
+                msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                for seq in target_sequences
+            ]
         
-        # 8. Unpack .a3m
-        unpacked_a3m = os.path.join(base_dir, "0.a3m")
-        
+        # 5. Unpack .a3m
         try:
             run_mmseqs(self.binary_path, 
                        ["unpackdb", 
                         result_a3m,
                         base_dir,
                         "--unpack-name-mode", "0",
-                        "--unpack-suffix", ".a3m"])
+                        "--unpack-suffix", ".a3m"],
+                       env=env)
         
         except (subprocess.CalledProcessError, IOError) as e:
             logging.error(f"Unpack msa failed: {e}")
-            return msa_tool.MsaToolResult(a3m="", target_sequence=target_sequence, e_value=self.e_value)
-        
-        with open(unpacked_a3m, 'rb') as f:
-            a3m = f.read().decode('utf-8', errors='ignore')
+            return [
+                msa_tool.MsaToolResult(a3m="", target_sequence=seq, e_value=self.e_value)
+                for seq in target_sequences
+            ]
 
-        # Remove non-printable characters (like \x00, \u0000, etc.)
-        a3m = re.sub(r'\x00', '', a3m)
-        a3m = re.sub(r'\u0000', '', a3m)
-
-        # Split content by lines and remove any empty lines (including last row if empty)
-        lines = a3m.strip().split('\n')
-        lines = [line.replace('\n', '').replace('\r', '').strip() for line in lines if line.strip() != '']
-
-        # Join cleaned lines back into a string
-        cleaned_a3m = '\n'.join(lines)
-        return msa_tool.MsaToolResult(a3m=cleaned_a3m, target_sequence=target_sequence, e_value=self.e_value)
+        results: list[msa_tool.MsaToolResult] = []
+        for idx, seq in enumerate(target_sequences):
+            a3m_text = self._read_unpacked_a3m(base_dir, idx)
+            results.append(msa_tool.MsaToolResult(a3m=a3m_text, target_sequence=seq, e_value=self.e_value))
+        return results
             
     
 
@@ -330,11 +432,17 @@ class MMseqs2(msa_tool.MsaTool):
             包含比对结果的MsaToolResult对象。
         """
         logging.info('Query sequence: %s', target_sequence)
-        
+
+        return self.query_many([target_sequence])[0]
+
+    def query_many(self, target_sequences: Sequence[str]) -> list[msa_tool.MsaToolResult]:
+        """Batch query for multiple sequences in a single MMseqs2 run."""
+        if not target_sequences:
+            return []
+
         with tempfile.TemporaryDirectory() as base_dir:
             query_path = os.path.join(base_dir, "query.fasta")
-            
             with open(query_path, "w") as f:
-                f.write(f">query\n{target_sequence}\n")
-            
-            return self._gpu_search(query_path, base_dir, target_sequence)
+                for i, seq in enumerate(target_sequences):
+                    f.write(f">q{i}\n{seq}\n")
+            return self._gpu_search_many(query_path, base_dir, target_sequences)

@@ -58,8 +58,6 @@ import jax
 from jax import numpy as jnp
 import numpy as np
 
-_DEFAULT_MODEL_DIR = pathlib.Path('/sfs/home/lujianzhang/Software/AF3_mmseqs/AF3_paras')
-_DEFAULT_DB_DIR = pathlib.Path('/data1/xuchunfu_ssd1/ljz/Database/')
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
   sys.path.insert(0, SCRIPT_DIR)
@@ -84,8 +82,8 @@ _OUTPUT_DIR = flags.DEFINE_string(
 
 _MODEL_DIR = flags.DEFINE_string(
     'model_dir',
-    _DEFAULT_MODEL_DIR.as_posix(),
-    'Path to the model to use for inference.',
+    None,
+    'Path to the model to use for inference (required if --run_inference=true).',
 )
 
 _FLASH_ATTENTION_IMPLEMENTATION = flags.DEFINE_enum(
@@ -142,6 +140,20 @@ _MMSEQS2_N_CPU = flags.DEFINE_integer(
     'Number of CPUs to use for MMseqs2. Default to min(cpu_count, 16).',
 )
 
+_MMSEQS2_MODE = flags.DEFINE_enum(
+    'mode',
+    default='normal',
+    enum_values=['normal', 'fast'],
+    help=(
+        "MMseqs2 pipeline mode. 'normal' uses the original full pipeline; "
+        "'fast' uses a simplified pipeline (createdb+search+result2msa+unpackdb). "
+        "Note: If you use 'normal' mode, you MUST build databases with "
+        "AF3_MMseqs_modified/database_pipeline/MMseqs_createDB_normal.sh. "
+        "If you use 'fast' mode, both normal/fast DB build scripts are compatible, "
+        "and MMseqs_createDB_fast.sh is much faster to build."
+    ),
+)
+
 # Control which stages to run.
 _RUN_DATA_PIPELINE = flags.DEFINE_bool(
     'run_data_pipeline',
@@ -157,7 +169,7 @@ _RUN_INFERENCE = flags.DEFINE_bool(
 # Database paths.
 DB_DIR = flags.DEFINE_multi_string(
     'db_dir',
-    (_DEFAULT_DB_DIR.as_posix(),),
+    (),
     'Path to the directory containing the databases. Can be specified multiple'
     ' times to search multiple directories in order.',
 )
@@ -739,6 +751,17 @@ def main(_):
         ' set to true.'
     )
 
+  if _RUN_DATA_PIPELINE.value and not DB_DIR.value:
+    raise ValueError(
+        'You set --run_data_pipeline=true but did not provide any --db_dir. '
+        'Please pass at least one --db_dir that contains the databases.'
+    )
+
+  if _RUN_INFERENCE.value and _MODEL_DIR.value is None:
+    raise ValueError(
+        'You set --run_inference=true but did not provide --model_dir.'
+    )
+
   if _INPUT_DIR.value is not None:
     fold_inputs = folding_input.load_fold_inputs_from_dir(
         pathlib.Path(_INPUT_DIR.value)
@@ -789,6 +812,7 @@ def main(_):
       'hmmsearch_binary_path': _HMMSEARCH_BINARY_PATH.value,
       'hmmbuild_binary_path': _HMMBUILD_BINARY_PATH.value,
       'mmseqs2_binary_path': _MMSEQS2_BINARY_PATH.value,
+      'mmseqs2_mode': _MMSEQS2_MODE.value,
       'small_bfd_database_path': expand_path(_SMALL_BFD_DATABASE_PATH.value),
       'mgnify_database_path': expand_path(_MGNIFY_DATABASE_PATH.value),
       'uniprot_cluster_annot_database_path': expand_path(
@@ -813,7 +837,7 @@ def main(_):
     }
     
     if len(original_cuda_devices.split(',')) >= 1:
-      pipeline_config["mmseqs2_gpu_devices"] = original_cuda_devices.split(',')[0]
+      pipeline_config["mmseqs2_gpu_devices"] = (original_cuda_devices.split(',')[0],)
       logging.info("Data pipeline will use GPU: %s",
                     pipeline_config["mmseqs2_gpu_devices"])
     
@@ -859,6 +883,14 @@ def main(_):
     print('Skipping running model inference.')
     model_runner = None
 
+  # Batch-accelerate data pipeline when multiple fold inputs are provided.
+  data_pipeline_config_for_loop = data_pipeline_config
+  if data_pipeline_config is not None and len(fold_inputs) > 1:
+    print(f'Batch-processing data pipeline for {len(fold_inputs)} fold inputs...')
+    dp = pipeline.DataPipeline(data_pipeline_config)
+    fold_inputs = dp.process_batch(fold_inputs)
+    data_pipeline_config_for_loop = None
+
   print(f'Processing fold inputs.')
   num_fold_inputs = 0
   for fold_input in fold_inputs:
@@ -870,7 +902,7 @@ def main(_):
             fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
     process_fold_input(
         fold_input=fold_input,
-        data_pipeline_config=data_pipeline_config,
+        data_pipeline_config=data_pipeline_config_for_loop,
         model_runner=model_runner,
         output_dir=os.path.join(_OUTPUT_DIR.value, fold_input.sanitised_name()),
         buckets=tuple(int(bucket) for bucket in _BUCKETS.value),

@@ -91,6 +91,10 @@ class MMseqs2Config:
     e_value: float
     max_sequences: int
     sensitivity: float
+    # MMseqs2 pipeline mode:
+    # - normal: full pipeline (createdb+search+...+expandaln+align+filterresult+result2msa+unpackdb)
+    # - fast: simplified pipeline (createdb+search+result2msa+unpackdb)
+    mode: str = "normal"
     num_iter: int = 3
     gpu_devices: tuple[str, ...] | None = None
     

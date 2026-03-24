@@ -296,6 +296,7 @@ def get_msa_tool(
             e_value=config.e_value,
             max_sequences=config.max_sequences,
             sensitivity=config.sensitivity,
+            mode=config.mode,
 
             ##################### Update #####################
             num_iter=config.num_iter,
@@ -361,6 +362,7 @@ def get_protein_msa_config(data_pipeline_config, database_path: str) -> msa_conf
             e_value=0.1,
             max_sequences=10000,
             sensitivity=7,
+            mode=getattr(data_pipeline_config, "mmseqs2_mode", "normal"),
             num_iter=3,  # Pass number of iterations of MMseqs2
             gpu_devices=data_pipeline_config.mmseqs2_gpu_devices,  # Pass GPU devices parameter
         )
