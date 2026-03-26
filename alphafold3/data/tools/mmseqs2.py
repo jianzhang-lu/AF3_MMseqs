@@ -110,7 +110,6 @@ class MMseqs2(msa_tool.MsaTool):
         self.mmseqs_dir = os.path.join(db_dir, f"{db_name}_mmseqs2")
         os.makedirs(self.mmseqs_dir, exist_ok=True)
         
-        # 基础数据库文件
         ## base_db example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04
         ## base_db_type example: /path/to/public_databases/uniprot_all_2021_04_mmseqs2/uniprot_all_2021_04.dbtype
         self.base_db = os.path.join(self.mmseqs_dir, db_name)
@@ -134,7 +133,6 @@ class MMseqs2(msa_tool.MsaTool):
                 raise ValueError(f"No database index in {self.mmseqs_dir}, please create first using createindex for CPU database!")
 
     # def _get_source_db_path(self) -> str:
-    #     """获取用于MSA转换的源数据库路径。"""
     #     db_basename = os.path.basename(self.database_path)
     #     db_name = os.path.splitext(db_basename)[0].replace('.fa', '').replace('.fasta', '')
     #     index_dir = os.path.join(os.path.dirname(self.database_path), f"{db_name}_mmseqs2_index")
@@ -425,12 +423,6 @@ class MMseqs2(msa_tool.MsaTool):
     
 
     def query(self, target_sequence: str) -> msa_tool.MsaToolResult:
-        """使用MMseqs2搜索序列数据库。
-        Args:
-            target_sequence: 目标序列。
-        Returns:
-            包含比对结果的MsaToolResult对象。
-        """
         logging.info('Query sequence: %s', target_sequence)
 
         return self.query_many([target_sequence])[0]

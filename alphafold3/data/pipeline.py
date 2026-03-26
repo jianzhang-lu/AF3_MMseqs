@@ -672,7 +672,7 @@ class DataPipeline:
   ) -> Sequence[folding_input.Input]:
     """Process multiple fold inputs with batched MMseqs2 MSA search.
 
-    This accelerates the data pipeline when the caller submits multiple inputs
+    This accelerates the data pipeline when the user submits multiple inputs
     (e.g. `run_intermediate.py --input_dir ...`) by:
       1) Writing all unique protein sequences into one FASTA
       2) Running MMseqs2 once per database

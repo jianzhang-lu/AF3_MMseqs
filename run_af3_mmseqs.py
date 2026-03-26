@@ -160,6 +160,11 @@ def build_intermediate_command(
     if (json_path is None) == (input_dir is None):
         raise ValueError("Exactly one of json_path or input_dir must be specified.")
 
+    def _append_absl_bool_flag(cmd_list: list[str], flag_name: str, flag_value: bool) -> None:
+        # absl.flags boolean style: --flag / --noflag (no equals form needed).
+        prefix = "" if flag_value else "no"
+        cmd_list.append(f"--{prefix}{flag_name}")
+
     cmd = [sys.executable, intermediate_script]
     if json_path is not None:
         cmd += ["--json_path", json_path]
@@ -170,16 +175,17 @@ def build_intermediate_command(
         "--model_dir", model_dir,
         "--db_dir", db_dir,
         "--output_dir", output_dir,
-        "--run_data_pipeline", str(run_data_pipeline),
-        "--run_inference", str(run_inference),
         "--mmseqs2_binary_path", mmseqs2_binary_path,
         "--mmseqs2_n_cpu", str(mmseqs2_n_cpu),
-        "--template_search", str(template_search),
         "--default_msa_database",
         ",".join(default_msa_database) if isinstance(default_msa_database, list) else str(default_msa_database),
         "--num_diffusion_samples", str(num_diffusion_samples),
         "--mode", mode,
     ]
+
+    _append_absl_bool_flag(cmd, "run_data_pipeline", run_data_pipeline)
+    _append_absl_bool_flag(cmd, "run_inference", run_inference)
+    _append_absl_bool_flag(cmd, "template_search", template_search)
 
     if custom_msa_database_path is not None:
         cmd += ["--custom_msa_database_path", custom_msa_database_path]

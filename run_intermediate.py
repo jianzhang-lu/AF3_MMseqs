@@ -431,7 +431,7 @@ class ModelRunner:
   ) -> list[base_model.InferenceResult]:
     """Generates structures from model outputs."""
     return list(
-        self._model_class.get_inference_result(
+        model.Model.get_inference_result(
             batch=batch, result=result, target_name=target_name
         )
     )
@@ -763,13 +763,13 @@ def main(_):
     )
 
   if _INPUT_DIR.value is not None:
-    fold_inputs = folding_input.load_fold_inputs_from_dir(
+    fold_inputs = list(folding_input.load_fold_inputs_from_dir(
         pathlib.Path(_INPUT_DIR.value)
-    )
+    ))
   elif _JSON_PATH.value is not None:
-    fold_inputs = folding_input.load_fold_inputs_from_path(
+    fold_inputs = list(folding_input.load_fold_inputs_from_path(
         pathlib.Path(_JSON_PATH.value)
-    )
+    ))
   else:
     raise AssertionError(
         'Exactly one of --json_path or --input_dir must be specified.'
@@ -839,7 +839,7 @@ def main(_):
     if len(original_cuda_devices.split(',')) >= 1:
       pipeline_config["mmseqs2_gpu_devices"] = (original_cuda_devices.split(',')[0],)
       logging.info("Data pipeline will use GPU: %s",
-                    pipeline_config["mmseqs2_gpu_devices"])
+                    original_cuda_devices.split(',')[0])
     
     data_pipeline_config = pipeline.DataPipelineConfig(**pipeline_config) 
     
@@ -885,6 +885,7 @@ def main(_):
 
   # Batch-accelerate data pipeline when multiple fold inputs are provided.
   data_pipeline_config_for_loop = data_pipeline_config
+
   if data_pipeline_config is not None and len(fold_inputs) > 1:
     print(f'Batch-processing data pipeline for {len(fold_inputs)} fold inputs...')
     dp = pipeline.DataPipeline(data_pipeline_config)
