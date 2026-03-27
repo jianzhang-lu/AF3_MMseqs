@@ -46,14 +46,22 @@ def parse_arguments():
             "MMseqs2 pipeline mode. 'normal' uses the original full pipeline; "
             "'fast' uses a simplified pipeline (createdb+search+result2msa+unpackdb). "
             "Note: If you use 'normal' mode, you MUST build databases with "
-            "AF3_MMseqs_modified/database_pipeline/MMseqs_createDB_normal.sh. "
+            "AF3_MMseqs/database_pipeline/MMseqs_createDB_normal.sh. "
             "If you use 'fast' mode, both normal/fast DB build scripts are compatible, "
             "and MMseqs_createDB_fast.sh is much faster to build."
         ),
     )
     parser.add_argument("--template_search", type=str2bool, default=True, help="Whether to use template search or not. Default is True.")
     # Define the user-custom database path for MSA search.
-    parser.add_argument("--custom_msa_database_path", default=None, help="User-custom database path, used for MSA search.")
+    parser.add_argument(
+        "--custom_msa_database_path",
+        action="append",
+        default=None,
+        help=(
+            "User-custom database path (.fasta/.fa), used for additional MSA search. "
+            "This flag can be passed multiple times to use multiple custom databases."
+        ),
+    )
     
     # Define the user-custom database path (.fasta file) for template search.
     parser.add_argument("--custom_template_fasta_path", default=None, help="User-custom database path (.fasta file), used for template search.")
@@ -150,7 +158,7 @@ def build_intermediate_command(
     mmseqs2_binary_path: str,
     mmseqs2_n_cpu: int,
     template_search: bool,
-    custom_msa_database_path: str | None,
+    custom_msa_database_path: list[str] | None,
     custom_template_fasta_path: str | None,
     custom_template_cif_dir: str | None,
     default_msa_database,
@@ -188,7 +196,9 @@ def build_intermediate_command(
     _append_absl_bool_flag(cmd, "template_search", template_search)
 
     if custom_msa_database_path is not None:
-        cmd += ["--custom_msa_database_path", custom_msa_database_path]
+        for db_path in custom_msa_database_path:
+            if db_path:
+                cmd += ["--custom_msa_database_path", db_path]
     if custom_template_fasta_path is not None:
         cmd += ["--custom_template_fasta_path", custom_template_fasta_path]
     if custom_template_cif_dir is not None:

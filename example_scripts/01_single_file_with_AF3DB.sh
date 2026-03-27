@@ -8,14 +8,16 @@ conda activate af3_mmseqs
 json_path="$1"
 output_dir="$2"
 
-python /sfs/home/lujianzhang/Software/AF3_mmseqs/run_af3_mmseqs.py \
-    --model_dir "/sfs/home/lujianzhang/Software/AF3_mmseqs/AF3_paras/" \
-    --db_dir "/data1/xuchunfu_ssd1/ljz/Database/" \
-    --mmseqs2_binary_path "/sfs/home/lujianzhang/miniconda3/envs/mmseqs/bin/mmseqs" \
+python /path/to/run_af3_mmseqs.py \
+    --model_dir "/path/to/AF3_paras_dir/" \
+    --db_dir "/path/to/database_dir/" \
+    --mmseqs2_binary_path "/path/to/mmseqs_binary_file" \
     --num_diffusion_samples 5 \
     --mmseqs2_n_cpu 32 \
     --json_path "$json_path" \
     --output_dir "$output_dir"
+
+# e.g. --mmseqs2_binary_path /home/miniconda3/envs/mmseqs/bin/mmseqs
 
 # --run_data_pipeline false/true
 # --run_inference false/true
