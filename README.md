@@ -4,56 +4,20 @@
 
 Key ideas:
 - **MMseqs2-GPU for protein MSAs** (instead of JackHMMer).
-- **Batch MSA search** when you submit multiple inputs (amortizes MMseqs overhead).
+- **Batch MSA search** when you submit multiple inputs (amortizes MMseqs overhead and significantly accelerates the speed).
 - Inspired by **AF3Complex**: **unpaired-only MSAs** (no paired MSAs), often improving complex predictions.
 - Flexible database control:
   - Use **any subset** of the default AF3 protein MSA databases (`sm`, `ur`, `up`, `mg`).
-  - Add **custom user MSA databases** (useful for viral / specialized datasets).
-  - Optional **custom template databases** (FASTA + mmCIF repository).
+  - Add one or multiple **custom user MSA databases** (useful for viral / specialized datasets).
+  - Optional **custom template database** (FASTA + mmCIF repository).
 
 This repository **does not ship AlphaFold 3 model weights**. You must obtain them separately under the official terms.
 
 ---
 
-## Quick Start (recommended)
+## Installation
 
-1) Activate an **existing AlphaFold 3 (v3.0.1) conda environment**, then clone it to a new env so you don’t modify your original setup:
-
-```bash
-conda create -n af3_mmseqs --clone <YOUR_AF3_ENV_NAME>
-conda activate af3_mmseqs
-```
-
-2) Install/prepare this repo’s `alphafold3` package in that environment (Route A / B1 style, see below), then:
-
-```bash
-build_data
-```
-
-3) Run a single job:
-
-```bash
-export CUDA_VISIBLE_DEVICES=0,1
-
-python run_af3_mmseqs.py \
-  --json_path /path/to/input.json \
-  --output_dir /path/to/out \
-  --model_dir /path/to/af3_model_dir \
-  --db_dir /path/to/af3_db_dir \
-  --mmseqs2_binary_path /path/to/mmseqs \
-  --mmseqs2_n_cpu 32 \
-  --mode normal \
-  --default_msa_database sm,ur,up,mg
-```
-
----
-
-## Installation (Route A / Route B1)
-
-> **We intentionally do not provide a “one-line pip install” (Route B2).**  
-> Follow the steps below to keep deployment predictable on HPC systems.
-
-### Route A (you already have an AF3 conda env)
+### Route A: Recommended, a very simple way but requiring that you already have an AF3 (v3.0.1) conda env that can successfully work
 
 **Goal:** create a new env `af3_mmseqs`, then replace only `alphafold3` inside that new env.
 
@@ -76,28 +40,32 @@ PY
 3) Backup the original `alphafold3` directory, then replace it with this repo’s version:
 
 ```bash
+git clone https://github.com/jianzhang-lu/AF3_MMseqs.git
+cd ./AF3_MMseqs
+```
+
+```bash
 # Example only: replace <SITE_PKGS_ALPHAFOLD3_DIR> with the printed path above.
 mv <SITE_PKGS_ALPHAFOLD3_DIR> <SITE_PKGS_ALPHAFOLD3_DIR>.bak
 rsync -a ./src/alphafold3/ <SITE_PKGS_ALPHAFOLD3_DIR>/
 ```
 
-4) Build the C++ extension (`alphafold3.cpp`) in the target environment:
+### Route B: For those who do not have AF3 conda env preinstalled (fresh setup)
+
+1) Follow the official AlphaFold 3 installation instructions first (GPU, CUDA, JAX, RDKit, etc.).  
+2) Then follow **Route A** steps on top of that environment.
+3) Build the C++ extension (`alphafold3.cpp`) in the target environment:
 
 ```bash
 # From the repo root (AF3_MMseqs/), inside the af3_mmseqs conda env:
 python -m pip install -e . --no-deps --no-build-isolation
 ```
 
-5) Generate required converter pickles (must be done once per environment):
+4) Generate required converter pickle files:
 
 ```bash
 build_data
 ```
-
-### Route B1 (fresh setup)
-
-1) Follow the official AlphaFold 3 installation instructions first (GPU, CUDA, JAX, RDKit, etc.).  
-2) Then follow **Route A** steps on top of that environment.
 
 ---
 
@@ -116,7 +84,7 @@ MMseqs2 can be **I/O- and memory-heavy**. For best speed, use:
 - A GPU node with **fast local SSD** for MMseqs temporary files
 - Sufficient RAM to cache large databases
 
-### Build from source (recommended for GPU)
+### Build from source (You can also refer to the [MMseqs2 documentation](https://github.com/soedinglab/MMseqs2/))
 
 ```bash
 git clone https://github.com/soedinglab/MMseqs2.git
@@ -143,11 +111,7 @@ For databases you want to use, the following must be accessible under the `--db_
 
 - The original FASTA file: `/<db_name>.fasta` (or `.fa` depending on your AF3 database files)
 - The MMseqs2 database directory: `/<db_name>_mmseqs2/`
-- The MMseqs2 GPU database prefix inside that directory: `/<db_name>_mmseqs2/<db_name>`
 - The mmCIF repository directory for templates: typically `/<db_dir>/mmcif_files`
-
-> In AF3_MMseqs, the default database filenames follow AlphaFold 3 conventions.  
-> If your filenames differ, run `run_intermediate.py` directly and override the database path flags there.
 
 ### Build MMseqs2 databases
 
@@ -172,7 +136,7 @@ Before running them, edit the script variables:
 
 ## GPU Selection (data pipeline vs inference)
 
-When running **both** data pipeline and inference, it is recommended to use **two GPUs**:
+When running **both** data pipeline and inference, it is requested to assign **two GPUs**:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -192,75 +156,13 @@ If you run only one stage, specify a single GPU:
 ```bash
 export CUDA_VISIBLE_DEVICES=4
 ```
-
 ---
 
-## Usage
-
-### Main entrypoint
-
-- `run_af3_mmseqs.py` (recommended)
-- `run_intermediate.py` (advanced / direct AlphaFold3-style runner)
-
-### Single JSON
-
-```bash
-python run_af3_mmseqs.py \
-  --json_path /path/to/input.json \
-  --output_dir /path/to/out \
-  --model_dir /path/to/af3_model_dir \
-  --db_dir /path/to/af3_db_dir \
-  --mmseqs2_binary_path /path/to/mmseqs \
-  --mmseqs2_n_cpu 32 \
-  --mode normal
-```
-
-### Batch directory of JSONs (batch MSA acceleration)
-
-```bash
-python run_af3_mmseqs.py \
-  --input_dir /path/to/json_dir \
-  --output_dir /path/to/out \
-  --model_dir /path/to/af3_model_dir \
-  --db_dir /path/to/af3_db_dir \
-  --mmseqs2_binary_path /path/to/mmseqs \
-  --mmseqs2_n_cpu 32 \
-  --mode fast
-```
-
-### Run only one stage
-
-Data pipeline only:
-
-```bash
-python run_af3_mmseqs.py \
-  --json_path /path/to/input.json \
-  --output_dir /path/to/out \
-  --model_dir /path/to/af3_model_dir \
-  --db_dir /path/to/af3_db_dir \
-  --mmseqs2_binary_path /path/to/mmseqs \
-  --run_inference false
-```
-
-Inference only (requires a `*_data.json` produced by the pipeline):
-
-```bash
-python run_af3_mmseqs.py \
-  --json_path /path/to/job_data.json \
-  --output_dir /path/to/out \
-  --model_dir /path/to/af3_model_dir \
-  --db_dir /path/to/af3_db_dir \
-  --mmseqs2_binary_path /path/to/mmseqs \
-  --run_data_pipeline false
-```
-
----
-
-## Parameters (most important)
+## Parameters
 
 ### Inputs / Outputs
 
-- `--json_path`: a single AlphaFold3 JSON (or a JSON list of jobs)
+- `--json_path`: a single AlphaFold3 JSON
 - `--input_dir`: directory containing `*.json` inputs (batch submit)
 - `--output_dir`: output root directory; each job writes into `output_dir/<job_name>/`
 
@@ -331,11 +233,12 @@ See `example_scripts/` for runnable command templates.
 
 ## Acknowledgements
 
-- AlphaFold 3: `https://github.com/google-deepmind/alphafold3`
-- MMseqs2: `https://github.com/soedinglab/MMseqs2`
-- ColabFold: `https://github.com/sokrypton/ColabFold`
-- AF3Complex: `https://github.com/Jfeldman34/AF3Complex`
-- AlphaFast: `https://github.com/RomeroLab/alphafast`
+- AlphaFold 3 (For main architecture): `https://github.com/google-deepmind/alphafold3`
+- MMseqs2 (For powerful MSA search tool): `https://github.com/soedinglab/MMseqs2`
+- ColabFold (For MSA search pipeline): `https://github.com/sokrypton/ColabFold`
+- AF3Complex (For complex prediction improvement): `https://github.com/Jfeldman34/AF3Complex`
+- AlphaFast (For some code reference): `https://github.com/RomeroLab/alphafast`
+- AF3_mmseqs2 from biocheming (For inital idea): `https://github.com/biocheming/AF3_mmseqs2`
 
 ---
 
