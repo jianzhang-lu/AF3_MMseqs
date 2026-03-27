@@ -233,12 +233,12 @@ See `example_scripts/` for runnable command templates.
 
 ## Acknowledgements
 
-- AlphaFold 3 (For main architecture): `https://github.com/google-deepmind/alphafold3`
-- MMseqs2 (For powerful MSA search tool): `https://github.com/soedinglab/MMseqs2`
-- ColabFold (For MSA search pipeline): `https://github.com/sokrypton/ColabFold`
-- AF3Complex (For complex prediction improvement): `https://github.com/Jfeldman34/AF3Complex`
-- AlphaFast (For some code reference): `https://github.com/RomeroLab/alphafast`
-- AF3_mmseqs2 from biocheming (For inital idea): `https://github.com/biocheming/AF3_mmseqs2`
+- [AlphaFold 3](https://github.com/google-deepmind/alphafold3)): For main architecture
+- [MMseqs2](https://github.com/soedinglab/MMseqs2)): For powerful MSA search tool
+- [ColabFold](https://github.com/sokrypton/ColabFold)): For MSA search pipeline
+- [AF3Complex](https://github.com/Jfeldman34/AF3Complex)): For complex prediction improvement
+- [AlphaFast](https://github.com/RomeroLab/alphafast)): For some code reference
+- [AF3_mmseqs2 from biocheming](https://github.com/biocheming/AF3_mmseqs2)): For inital idea
 
 ---
 
