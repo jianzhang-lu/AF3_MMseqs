@@ -339,6 +339,3 @@ See `example_scripts/` for runnable command templates.
 
 ---
 
-## Notes / Potential improvements (no code changes made here)
-
-None.
