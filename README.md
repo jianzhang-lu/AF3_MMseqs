@@ -1,4 +1,4 @@
-# AF3_MMseqs
+# AF3_MMseqs: ultra-fast AF3-based software which supports custom database or partial AF3DB MSA search.
 
 **AF3_MMseqs** is a modified AlphaFold 3 data pipeline that replaces the original protein MSA search (JackHMMer) with **MMseqs2-GPU**, delivering large speedups while keeping the overall AlphaFold 3 workflow unchanged (data pipeline → inference).
 
